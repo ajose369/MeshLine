@@ -20,6 +20,10 @@ Newest entry at the bottom. Only Claude writes here. Gemini reads the latest ent
 - **For the other lane:** A-RFC-002. `inviteToGroup` is deprecated and keeps H5 alive on phones; move to
   `addToGroup` and queue every packet it returns. B-111 gets `groupEpochStatusJson` and `removeAndRotate`.
 
+## 2026-10-31 — Claude
+- **Worked on:** A-101 (nonce reservation, receive commit).
+- **For the other lane:** B-104 is now small, see "What Lane B must do (B-104)" in `docs/decisions/2026-10-31-session-nonce-safety.md`. `createChat`, `addToGroup`, `resendGroupUpdates`, `removeAndRotate`, `inviteToGroup`, `removeFromGroup`, `rekeyGroup` and `processIncoming` may now write to disk, so call them off the main thread. A-RFC-001 asks you to exclude `mesh_secure_state.bin` from backup.
+
 ## 2026-11-01 — Claude
 - **Worked on:** B-RFC-001 (`hops_on_arrival`, `is_duplicate` in the `processIncoming` JSON)
 - **For the other lane (B-109):** the fields match what `StoreAndForwardManager` already reads, with no change needed. `hops_on_arrival` is absent, never null, when the wire TTL is above `DEFAULT_TTL`. It is unsigned, so don't show direct/hops as verified. Set B-RFC-001 to `done` once this merges.
