@@ -89,7 +89,8 @@ class BleTransportManager(private val context: Context) {
         @Volatile var submittedIndex: Int = -1,
         @Volatile var acknowledgedIndex: Int = -1,
         val characteristic: BluetoothGattCharacteristic,
-        var timeoutRunnable: Runnable? = null
+        var timeoutRunnable: Runnable? = null,
+        val peerAddress: String? = null
     ) {
         /**
          * Returns the index of the first packet that was not fully acknowledged.
@@ -171,6 +172,10 @@ class BleTransportManager(private val context: Context) {
 
     internal var closeInvoker: (gatt: BluetoothGatt) -> Unit =
         ::defaultClose
+
+    internal var characteristicResolver: (gatt: BluetoothGatt) -> BluetoothGattCharacteristic? = { gatt ->
+        gatt.getService(MESHLINE_SERVICE_UUID)?.getCharacteristic(MESHLINE_CHAR_UUID)
+    }
 
     internal var packetIdResolver: (ByteArray) -> String? =
         MeshCoreBridge::packetId
@@ -425,8 +430,7 @@ class BleTransportManager(private val context: Context) {
                 return
             }
 
-            val characteristic = gatt.getService(MESHLINE_SERVICE_UUID)
-                ?.getCharacteristic(MESHLINE_CHAR_UUID)
+            val characteristic = characteristicResolver(gatt)
             if (characteristic == null) {
                 if (address != null) {
                     connectedDevices.remove(address)
@@ -441,7 +445,7 @@ class BleTransportManager(private val context: Context) {
                 return
             }
 
-            val packets = StoreAndForwardManager.getInstance(context).drainOutbound()
+            val packets = StoreAndForwardManager.getInstance(context).getOutboundPacketsForPeer(address)
             if (packets.isEmpty()) {
                 disconnectQuietly(gatt)
                 return
@@ -471,7 +475,8 @@ class BleTransportManager(private val context: Context) {
                 frames = frames,
                 submittedIndex = -1,
                 acknowledgedIndex = -1,
-                characteristic = characteristic
+                characteristic = characteristic,
+                peerAddress = address
             )
             writeStates[address] = state
             sendNextFrame(gatt, state)
@@ -509,7 +514,8 @@ class BleTransportManager(private val context: Context) {
             // Mark the submitted frame as successfully acknowledged
             state.acknowledgedIndex = state.submittedIndex
 
-            // If this frame completed transmission of a whole packet, mark it sent
+            // If this frame completed transmission of a whole packet, record it in custody for this peer
+            // and mark only that specific message as handed off (B-105).
             val ackedIdx = state.acknowledgedIndex
             if (ackedIdx in state.frames.indices) {
                 val currentPacketIdx = state.frames[ackedIdx].packetIndex
@@ -517,9 +523,11 @@ class BleTransportManager(private val context: Context) {
                     state.frames[ackedIdx + 1].packetIndex > currentPacketIdx
                 if (isLastFrameOfPacket && currentPacketIdx in state.packets.indices) {
                     val packet = state.packets[currentPacketIdx]
+                    val store = StoreAndForwardManager.getInstance(context)
+                    store.markPacketDeliveredToPeer(packet, address)
                     val packetId = packetIdResolver(packet)
                     if (packetId != null) {
-                        StoreAndForwardManager.getInstance(context).markSent(packetId)
+                        store.markSent(packetId)
                     }
                 }
             }
@@ -757,11 +765,13 @@ class BleTransportManager(private val context: Context) {
 
                 if (packet != null) {
                     val directRssi = if (deviceKey != "unknown") deviceRssi[deviceKey] else null
+                    val sourceAddr = if (deviceKey != "unknown") deviceKey else null
                     StoreAndForwardManager.getInstance(context)
                         .processIncomingPacket(
                             packet,
                             transport = "Bluetooth LE",
-                            directLinkRssi = directRssi
+                            directLinkRssi = directRssi,
+                            sourceAddress = sourceAddr
                         )
                 }
             }
