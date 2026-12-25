@@ -2,6 +2,10 @@ package org.meshline.app.db
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -466,7 +470,10 @@ class GroupEpochTest {
     @Test
     fun `startup resend rebuilds invites for queued admin groups without any UI`() {
         StoreAndForwardManager.resetForTesting()
-        var resendCalls = 0
+        val callerThread = Thread.currentThread()
+        val resendThread = AtomicReference<Thread?>(null)
+        val resendInvoked = CountDownLatch(1)
+        val resendCalls = AtomicInteger(0)
         StoreAndForwardManager.defaultGroupsJsonInvoker = { groupsJsonFor(epoch = 2) }
         StoreAndForwardManager.defaultGroupEpochStatusInvoker = {
             statusJsonFor(
@@ -475,13 +482,27 @@ class GroupEpochTest {
             )
         }
         StoreAndForwardManager.defaultResendGroupUpdatesInvoker = {
-            resendCalls++
+            resendThread.set(Thread.currentThread())
+            resendCalls.incrementAndGet()
+            resendInvoked.countDown()
             """{"invite_packets_hex":["f00d"],"unreachable":[]}"""
         }
 
         val restarted = StoreAndForwardManager.getInstance(context)
         try {
-            assertEquals(1, resendCalls)
+            assertTrue(
+                "Startup resend should run off the caller thread",
+                resendInvoked.await(5, TimeUnit.SECONDS)
+            )
+            assertTrue(
+                "Startup resend must not block the caller thread",
+                resendThread.get() != null && resendThread.get() != callerThread
+            )
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (restarted.pendingOutboundCount() < 1 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+            assertEquals(1, resendCalls.get())
             assertEquals(1, restarted.pendingOutboundCount())
         } finally {
             restarted.panicWipe()

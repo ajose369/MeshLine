@@ -33,6 +33,9 @@ import androidx.compose.ui.unit.sp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.meshline.app.R
 import org.meshline.app.bridge.MeshCoreBridge
 import org.meshline.app.db.GroupEntity
@@ -71,8 +74,10 @@ fun ChatScreen() {
     val groups by store.groupsFlow.collectAsState()
     val epochStatuses by store.groupEpochStatusesFlow.collectAsState()
 
+    val scope = rememberCoroutineScope()
     var conversation by remember { mutableStateOf<Conversation>(Conversation.Public) }
     var inputText by remember { mutableStateOf("") }
+    var sendInFlight by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     var verifyingPeer by remember { mutableStateOf<PeerNodeEntity?>(null) }
     var creatingGroup by remember { mutableStateOf(false) }
@@ -262,22 +267,36 @@ fun ChatScreen() {
                 inputText = inputText,
                 onTextChange = { inputText = it },
                 accent = conversationAccent(conversation),
-                canSend = MeshCoreBridge.isReady() &&
+                canSend = !sendInFlight &&
+                    MeshCoreBridge.isReady() &&
                     inputText.isNotBlank() &&
                     conversation !is Conversation.Public,
                 onSend = {
+                    if (sendInFlight) return@Composer
+                    val textToSend = inputText
                     when (val c = conversation) {
                         is Conversation.Direct -> {
-                            notice = if (store.sendChat(c.peer.nodeId, inputText)) {
-                                inputText = ""
-                                null
-                            } else {
-                                "Message not sent: the encrypted link is not ready."
+                            sendInFlight = true
+                            scope.launch {
+                                try {
+                                    // createChat may write a nonce reservation to disk (A-101).
+                                    val sent = withContext(Dispatchers.IO) {
+                                        store.sendChat(c.peer.nodeId, textToSend)
+                                    }
+                                    notice = if (sent) {
+                                        if (inputText == textToSend) inputText = ""
+                                        null
+                                    } else {
+                                        context.getString(R.string.chat_send_failed)
+                                    }
+                                } finally {
+                                    sendInFlight = false
+                                }
                             }
                         }
 
                         is Conversation.Private -> {
-                            notice = if (store.sendGroupChat(c.group.groupId, inputText)) {
+                            notice = if (store.sendGroupChat(c.group.groupId, textToSend)) {
                                 inputText = ""
                                 null
                             } else {

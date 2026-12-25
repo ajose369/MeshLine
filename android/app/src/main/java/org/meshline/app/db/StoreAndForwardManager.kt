@@ -54,7 +54,10 @@ data class PeerNodeEntity(
 data class GroupRekeyReport(
     /** Invite packets queued into custody; does not prove any member holds the key. */
     val invitesSent: Int,
-    /** Members with no pairwise session, for whom no update packet could be built. */
+    /**
+     * Members for whom no update packet could be built (no pairwise session, or
+     * the durable nonce reservation could not be written).
+     */
     val unreachable: List<String>
 ) {
     /** True only when a packet was queued for every remaining member (still unconfirmed). */
@@ -261,7 +264,7 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         messageStore.putAll(EncryptedMessageStore.load(context).associateBy { it.msgId })
         publishMessages()
         syncGroups()
-        resendQueuedGroupsOnStartup()
+        scheduleStartupGroupResend()
     }
 
     companion object {
@@ -364,13 +367,16 @@ class StoreAndForwardManager private constructor(private val context: Context) {
 
     /**
      * Builds, records, and queues an encrypted chat message.
-     * Returns false when no secure session exists with the recipient; the
-     * message is never downgraded to plaintext.
+     * Returns false when no secure session exists with the recipient or the
+     * durable nonce reservation could not be written; the message is never
+     * downgraded to plaintext or retried through another path.
+     *
+     * May write to disk via the bridge (A-101), so call it off the main thread.
      */
     fun sendChat(recipientIdHex: String, text: String): Boolean {
         val created = createChatPacketInvoker(recipientIdHex, text)
         if (created == null) {
-            Log.w(TAG, "Chat not sent: no secure session with $recipientIdHex.")
+            Log.w(TAG, "Chat not sent: no secure session with $recipientIdHex or nonce reservation failed.")
             recordLocalMessage(UUID.randomUUID().toString(), text, "Chat", MessageStatus.FAILED, recipientIdHex, encrypted = true)
             return false
         }
@@ -504,6 +510,25 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     private fun retryIntervalForAttempt(attempt: Int): Long =
         (GROUP_UPDATE_RETRY_INTERVAL_MILLIS * (1L shl attempt.coerceIn(0, 3)))
             .coerceAtMost(MAX_GROUP_UPDATE_RETRY_INTERVAL_MILLIS)
+
+    /**
+     * Rebuilding queued group invites may reserve nonces on disk (A-101), so it
+     * runs off the caller's thread (`getInstance()` is called from
+     * `MeshLineApplication.onCreate()` on the main thread).
+     */
+    private fun scheduleStartupGroupResend() {
+        if (groupEpochStatusStore.values.none { it.hasQueued }) return
+        val generation = wipeGeneration.get()
+        try {
+            paceExecutor.execute {
+                if (wipeGeneration.get() == generation) {
+                    resendQueuedGroupsOnStartup()
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not schedule startup group resend.", e)
+        }
+    }
 
     /**
      * Custody is in memory only, so after a process restart any admin group
