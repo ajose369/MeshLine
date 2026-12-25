@@ -3,6 +3,8 @@ package org.meshline.app.db
 import android.content.Context
 import android.util.Log
 import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -54,6 +56,48 @@ data class GroupRekeyReport(
 }
 
 /**
+ * A packet retained in local custody for store-and-forward mesh propagation.
+ *
+ * Packets stay in local custody independently of individual BLE connections.
+ * Bounded fan-out ensures each connected neighbour receives the packet once,
+ * while preventing packets from being handed back to the neighbour that supplied them.
+ */
+data class CustodyPacket(
+    val packetId: String,
+    val bytes: ByteArray,
+    val sourceAddress: String? = null,
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    val originated: Boolean = false,
+    val expiryMillis: Long? = if (originated) null else createdAtMillis + StoreAndForwardManager.DEFAULT_CUSTODY_TTL_MILLIS,
+    val localMsgId: String? = null,
+    val deliveredPeers: MutableSet<String> = Collections.synchronizedSet(mutableSetOf<String>())
+) {
+    fun isExpired(nowMillis: Long = System.currentTimeMillis()): Boolean =
+        expiryMillis != null && nowMillis >= expiryMillis
+
+    fun isEligibleForPeer(peerAddress: String, nowMillis: Long = System.currentTimeMillis()): Boolean {
+        if (isExpired(nowMillis)) return false
+        val normalized = peerAddress.uppercase()
+        if (sourceAddress != null && sourceAddress.uppercase() == normalized) return false
+        return !deliveredPeers.any { it.uppercase() == normalized }
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is CustodyPacket) return false
+        return packetId == other.packetId
+    }
+
+    override fun hashCode(): Int = packetId.hashCode()
+}
+
+internal fun packetHash(bytes: ByteArray): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    val digest = md.digest(bytes)
+    return digest.joinToString("") { "%02x".format(it) }
+}
+
+/**
  * Custody store for messages, pins, and peers.
  *
  * Everything in here originates from a packet the native core has already
@@ -68,7 +112,9 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     private val pinStore = ConcurrentHashMap<String, ResourcePinEntity>()
     private val peerStore = ConcurrentHashMap<String, PeerNodeEntity>()
     private val groupStore = ConcurrentHashMap<String, GroupEntity>()
-    private val outboundQueue = ConcurrentLinkedQueue<ByteArray>()
+    private val custodyStore = ConcurrentHashMap<String, CustodyPacket>()
+    private val custodyOrder = ConcurrentLinkedQueue<String>()
+    private val custodyLock = Any()
 
     private val _messagesFlow = MutableStateFlow<List<MessageEntity>>(emptyList())
     val messagesFlow: StateFlow<List<MessageEntity>> = _messagesFlow.asStateFlow()
@@ -122,6 +168,18 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         /** Peers unheard from for this long stop being shown as in range. */
         private const val PEER_STALE_MILLIS = 5 * 60 * 1000L
 
+        /** Default custody time-to-live for transit packets held for mesh propagation (10 minutes). */
+        const val DEFAULT_CUSTODY_TTL_MILLIS = 10 * 60 * 1000L
+
+        /** Maximum number of transit (non-originated) packets retained in custody. */
+        const val MAX_CUSTODY_PACKETS = 256
+
+        /**
+         * Maximum number of device-originated packets retained in custody.
+         * Tracked separately so relayed traffic can never evict the user's own SOS or chat.
+         */
+        const val MAX_ORIGINATED_CUSTODY_PACKETS = 256
+
         @Volatile
         private var INSTANCE: StoreAndForwardManager? = null
 
@@ -159,8 +217,14 @@ class StoreAndForwardManager private constructor(private val context: Context) {
             recordLocalMessage(UUID.randomUUID().toString(), text, "PublicSos", MessageStatus.FAILED)
             return false
         }
-        outboundQueue.add(created.bytes)
         recordLocalMessage(created.msgIdHex, text, "PublicSos", MessageStatus.QUEUED)
+        addCustodyPacket(
+            packet = created.bytes,
+            sourceAddress = null,
+            originated = true,
+            ttlMillis = null,
+            localMsgId = created.msgIdHex
+        )
         return true
     }
 
@@ -176,15 +240,21 @@ class StoreAndForwardManager private constructor(private val context: Context) {
             recordLocalMessage(UUID.randomUUID().toString(), text, "Chat", MessageStatus.FAILED, recipientIdHex, encrypted = true)
             return false
         }
-        outboundQueue.add(created.bytes)
         recordLocalMessage(created.msgIdHex, text, "Chat", MessageStatus.QUEUED, recipientIdHex, encrypted = true)
+        addCustodyPacket(
+            packet = created.bytes,
+            sourceAddress = null,
+            originated = true,
+            ttlMillis = null,
+            localMsgId = created.msgIdHex
+        )
         return true
     }
 
     /** Starts a Noise handshake so chat with this peer becomes possible. */
     fun startHandshake(peerIdHex: String): Boolean {
         val packet = MeshCoreBridge.beginHandshake(peerIdHex) ?: return false
-        outboundQueue.add(packet)
+        addCustodyPacket(packet, sourceAddress = null, originated = true, ttlMillis = null)
         return true
     }
 
@@ -242,7 +312,7 @@ class StoreAndForwardManager private constructor(private val context: Context) {
             Log.w(TAG, "Invite not sent: no session with $peerIdHex, or not the group admin.")
             return false
         }
-        outboundQueue.add(packet)
+        addCustodyPacket(packet, sourceAddress = null, originated = true, ttlMillis = null)
         syncGroups()
         schedulePersist()
         return true
@@ -268,7 +338,6 @@ class StoreAndForwardManager private constructor(private val context: Context) {
             )
             return false
         }
-        outboundQueue.add(created.bytes)
         recordLocalMessage(
             created.msgIdHex,
             text,
@@ -277,6 +346,13 @@ class StoreAndForwardManager private constructor(private val context: Context) {
             MessageEntity.BROADCAST_RECIPIENT,
             encrypted = true,
             groupId = groupIdHex
+        )
+        addCustodyPacket(
+            packet = created.bytes,
+            sourceAddress = null,
+            originated = true,
+            ttlMillis = null,
+            localMsgId = created.msgIdHex
         )
         return true
     }
@@ -302,7 +378,12 @@ class StoreAndForwardManager private constructor(private val context: Context) {
             val obj = JSONObject(json)
             val packets = obj.getJSONArray("invite_packets_hex")
             for (i in 0 until packets.length()) {
-                outboundQueue.add(packets.getString(i).hexToBytes())
+                addCustodyPacket(
+                    packet = packets.getString(i).hexToBytes(),
+                    sourceAddress = null,
+                    originated = true,
+                    ttlMillis = null
+                )
             }
             val unreachableArray = obj.getJSONArray("unreachable")
             val unreachable = (0 until unreachableArray.length())
@@ -383,25 +464,231 @@ class StoreAndForwardManager private constructor(private val context: Context) {
             return false
         }
 
-        outboundQueue.add(packet)
+        addCustodyPacket(packet, sourceAddress = null, originated = true, ttlMillis = null)
         syncResourcePins()
         return true
     }
 
-    /** Drains everything waiting to be transmitted. */
+    /**
+     * Enqueues a packet in local custody atomically.
+     *
+     * Originated packets do not expire by default and are tracked against their
+     * own cap so relayed transit traffic can never evict the user's own SOS or chat.
+     * If a packet with identical bytes is already present, the existing record is kept.
+     */
+    fun addCustodyPacket(
+        packet: ByteArray,
+        sourceAddress: String? = null,
+        originated: Boolean = false,
+        ttlMillis: Long? = if (originated) null else DEFAULT_CUSTODY_TTL_MILLIS,
+        localMsgId: String? = null
+    ): CustodyPacket {
+        val now = System.currentTimeMillis()
+        val id = packetHash(packet)
+        val droppedIds = mutableListOf<String>()
+        val result = synchronized(custodyLock) {
+            droppedIds += pruneExpiredCustodyLocked(now)
+            val existing = custodyStore[id]
+            if (existing != null) {
+                return@synchronized existing
+            }
+            evictIfAtCapLocked(originated)?.let { droppedIds += it }
+            val cp = CustodyPacket(
+                packetId = id,
+                bytes = packet,
+                sourceAddress = sourceAddress,
+                createdAtMillis = now,
+                originated = originated,
+                expiryMillis = ttlMillis?.let { now + it },
+                localMsgId = localMsgId
+            )
+            custodyStore[id] = cp
+            custodyOrder.add(id)
+            cp
+        }
+        markMessagesFailed(droppedIds)
+        return result
+    }
+
+    /**
+     * Restores an uncompleted packet snapshot after a failed or interrupted transfer,
+     * preserving its original source, expiry, origin, and delivered-peer tracking.
+     * Expired packets are never resurrected with a fresh TTL.
+     */
+    fun requeueCustodySnapshot(snapshot: CustodyPacket, nowMillis: Long = System.currentTimeMillis()) {
+        val droppedIds = mutableListOf<String>()
+        synchronized(custodyLock) {
+            droppedIds += pruneExpiredCustodyLocked(nowMillis)
+            if (snapshot.isExpired(nowMillis)) {
+                snapshot.localMsgId?.let { droppedIds += it }
+                return@synchronized
+            }
+            if (custodyStore.containsKey(snapshot.packetId)) {
+                return@synchronized
+            }
+            evictIfAtCapLocked(snapshot.originated)?.let { droppedIds += it }
+            custodyStore[snapshot.packetId] = snapshot
+            custodyOrder.add(snapshot.packetId)
+        }
+        markMessagesFailed(droppedIds)
+    }
+
+    /**
+     * Evicts the oldest packet of the same origin class when that class is full.
+     * Transit traffic can only evict transit packets; originated packets are never
+     * displaced by relayed packets.
+     *
+     * Must be called while holding [custodyLock].
+     */
+    private fun evictIfAtCapLocked(originated: Boolean): String? {
+        val cap = if (originated) MAX_ORIGINATED_CUSTODY_PACKETS else MAX_CUSTODY_PACKETS
+        val currentCount = custodyStore.values.count { it.originated == originated }
+        if (currentCount < cap) return null
+
+        val iter = custodyOrder.iterator()
+        while (iter.hasNext()) {
+            val candidateId = iter.next()
+            val candidate = custodyStore[candidateId]
+            if (candidate == null) {
+                iter.remove()
+                continue
+            }
+            if (candidate.originated == originated) {
+                iter.remove()
+                custodyStore.remove(candidateId)
+                return candidate.localMsgId
+            }
+        }
+        return null
+    }
+
+    /**
+     * Returns custody snapshots eligible to be transmitted to [peerAddress].
+     * Excludes expired packets, packets already delivered to this peer, and packets
+     * supplied by this peer (first supplier with matching address).
+     */
+    fun getOutboundCustodyForPeer(peerAddress: String): List<CustodyPacket> {
+        val now = System.currentTimeMillis()
+        val droppedIds: List<String>
+        val result = mutableListOf<CustodyPacket>()
+        synchronized(custodyLock) {
+            droppedIds = pruneExpiredCustodyLocked(now)
+            for (id in custodyOrder) {
+                val cp = custodyStore[id] ?: continue
+                if (cp.isEligibleForPeer(peerAddress, now)) {
+                    result.add(cp)
+                }
+            }
+        }
+        markMessagesFailed(droppedIds)
+        return result
+    }
+
+    /**
+     * Returns all packets in custody that are eligible to be transmitted to [peerAddress].
+     * Excludes expired packets, packets already delivered to this peer, and packets
+     * that were originally supplied by this peer (flood fan-out without echoes).
+     */
+    fun getOutboundPacketsForPeer(peerAddress: String): List<ByteArray> =
+        getOutboundCustodyForPeer(peerAddress).map { it.bytes }
+
+    /**
+     * Records that [peerAddress] has fully received [packet], so it is not
+     * retransmitted to this peer on subsequent connections.
+     */
+    fun markPacketDeliveredToPeer(packet: ByteArray, peerAddress: String) {
+        val id = packetHash(packet)
+        val cp = custodyStore[id] ?: return
+        cp.deliveredPeers.add(peerAddress.uppercase())
+        cp.localMsgId?.let { markSent(it) }
+    }
+
+    fun isPacketDeliveredToPeer(packet: ByteArray, peerAddress: String): Boolean {
+        val id = packetHash(packet)
+        val cp = custodyStore[id] ?: return false
+        return cp.deliveredPeers.any { it.equals(peerAddress, ignoreCase = true) }
+    }
+
+    fun getCustodyPacket(packet: ByteArray): CustodyPacket? {
+        val id = packetHash(packet)
+        return custodyStore[id]
+    }
+
+    fun pruneExpiredCustody(nowMillis: Long = System.currentTimeMillis()) {
+        val droppedIds = synchronized(custodyLock) {
+            pruneExpiredCustodyLocked(nowMillis)
+        }
+        markMessagesFailed(droppedIds)
+    }
+
+    /** Must be called while holding [custodyLock]. */
+    private fun pruneExpiredCustodyLocked(nowMillis: Long): List<String> {
+        val droppedIds = mutableListOf<String>()
+        val it = custodyStore.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (entry.value.isExpired(nowMillis)) {
+                entry.value.localMsgId?.let { droppedIds += it }
+                it.remove()
+            }
+        }
+        custodyOrder.removeIf { !custodyStore.containsKey(it) }
+        return droppedIds
+    }
+
+    fun clearCustody() {
+        synchronized(custodyLock) {
+            custodyStore.clear()
+            custodyOrder.clear()
+        }
+    }
+
+    /** Drains everything waiting to be transmitted. Primarily for tests. */
     fun drainOutbound(): List<ByteArray> {
         val packets = mutableListOf<ByteArray>()
-        while (true) {
-            packets.add(outboundQueue.poll() ?: break)
+        val droppedIds = mutableListOf<String>()
+        synchronized(custodyLock) {
+            while (true) {
+                val id = custodyOrder.poll() ?: break
+                val cp = custodyStore.remove(id) ?: continue
+                if (cp.isExpired()) {
+                    cp.localMsgId?.let { droppedIds += it }
+                } else {
+                    packets.add(cp.bytes)
+                }
+            }
         }
+        markMessagesFailed(droppedIds)
         return packets
     }
 
-    fun queueRawPacket(packet: ByteArray) {
-        outboundQueue.add(packet)
+    fun queueRawPacket(packet: ByteArray, sourceAddress: String? = null) {
+        addCustodyPacket(packet, sourceAddress = sourceAddress)
     }
 
-    fun hasPendingOutbound(): Boolean = outboundQueue.isNotEmpty()
+    fun hasPendingOutbound(): Boolean {
+        val droppedIds: List<String>
+        val nonEmpty = synchronized(custodyLock) {
+            droppedIds = pruneExpiredCustodyLocked(System.currentTimeMillis())
+            custodyStore.isNotEmpty()
+        }
+        markMessagesFailed(droppedIds)
+        return nonEmpty
+    }
+
+    fun hasPendingOutboundForPeer(peerAddress: String): Boolean {
+        val now = System.currentTimeMillis()
+        val droppedIds: List<String>
+        val eligible = synchronized(custodyLock) {
+            droppedIds = pruneExpiredCustodyLocked(now)
+            custodyOrder.any { id ->
+                val cp = custodyStore[id]
+                cp != null && cp.isEligibleForPeer(peerAddress, now)
+            }
+        }
+        markMessagesFailed(droppedIds)
+        return eligible
+    }
 
     /**
      * How many packets this device is still holding for the mesh.
@@ -410,7 +697,15 @@ class StoreAndForwardManager private constructor(private val context: Context) {
      * of a user: a non-zero count means their phone is carrying someone else's
      * traffic and walking away from the crowd throws it away.
      */
-    fun pendingOutboundCount(): Int = outboundQueue.size
+    fun pendingOutboundCount(): Int {
+        val droppedIds: List<String>
+        val count = synchronized(custodyLock) {
+            droppedIds = pruneExpiredCustodyLocked(System.currentTimeMillis())
+            custodyStore.size
+        }
+        markMessagesFailed(droppedIds)
+        return count
+    }
 
     // -----------------------------------------------------------------------
     // Inbound
@@ -424,7 +719,8 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     fun processIncomingPacket(
         rawPacket: ByteArray,
         transport: String = "Bluetooth LE",
-        directLinkRssi: Int? = null
+        directLinkRssi: Int? = null,
+        sourceAddress: String? = null
     ) {
         val json = processIncomingInvoker(rawPacket)
         if (json == null) {
@@ -443,9 +739,10 @@ class StoreAndForwardManager private constructor(private val context: Context) {
             val addressedToUs = obj.getBoolean("addressed_to_us")
 
             // Anything that needs to go back out.
-            obj.optStringOrNull("relay_packet_hex")?.let { outboundQueue.add(it.hexToBytes()) }
-            obj.optStringOrNull("ack_packet_hex")?.let { outboundQueue.add(it.hexToBytes()) }
-            obj.optStringOrNull("handshake_reply_hex")?.let { outboundQueue.add(it.hexToBytes()) }
+            // Relayed packets record their source neighbor to prevent echo fan-out back to supplier.
+            obj.optStringOrNull("relay_packet_hex")?.let { addCustodyPacket(it.hexToBytes(), sourceAddress = sourceAddress) }
+            obj.optStringOrNull("ack_packet_hex")?.let { addCustodyPacket(it.hexToBytes(), sourceAddress = null) }
+            obj.optStringOrNull("handshake_reply_hex")?.let { addCustodyPacket(it.hexToBytes(), sourceAddress = null) }
 
             // Classify transport hop evidence fail-closed (B-RFC-001, REVIEW H13).
             // Without explicit core confirmation via hops_on_arrival == 0, no packet
@@ -677,7 +974,7 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         recipientId: String = MessageEntity.BROADCAST_RECIPIENT,
         encrypted: Boolean = false,
         groupId: String? = null
-    ) {
+    ): String {
         upsertMessage(
             MessageEntity(
                 msgId = msgId,
@@ -692,6 +989,24 @@ class StoreAndForwardManager private constructor(private val context: Context) {
                 groupId = groupId
             )
         )
+        return msgId
+    }
+
+    private fun markMessagesFailed(msgIds: List<String>) {
+        if (msgIds.isEmpty()) return
+        var changed = false
+        for (msgId in msgIds) {
+            val existing = messageStore[msgId] ?: continue
+            if (existing.status == MessageStatus.QUEUED) {
+                Log.w(TAG, "Originated packet dropped from custody before handoff; marking message $msgId FAILED.")
+                messageStore[msgId] = existing.copy(status = MessageStatus.FAILED)
+                changed = true
+            }
+        }
+        if (changed) {
+            publishMessages()
+            schedulePersist()
+        }
     }
 
     private fun upsertMessage(message: MessageEntity) {
@@ -815,7 +1130,7 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         messageStore.clear()
         groupStore.clear()
         peerStore.clear()
-        outboundQueue.clear()
+        clearCustody()
 
         EncryptedMessageStore.wipe(context)
         SecureStateStore.wipe(context)
