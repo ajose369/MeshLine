@@ -17,7 +17,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.meshline.app.R
 import org.meshline.app.db.GroupEntity
 import org.meshline.app.db.MemberEpochState
@@ -217,23 +219,18 @@ fun ManageGroupDialog(
     onNotice: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val epochStatuses by store.groupEpochStatusesFlow.collectAsState()
     val epochStatus = epochStatuses[group.groupId]
+    var opInFlight by remember { mutableStateOf(false) }
     val invitable = remember(peers, group) {
         peers.filter { it.hasSecureSession && it.nodeId !in group.members }
     }
 
     LaunchedEffect(group.groupId, group.isAdmin) {
         if (group.isAdmin) {
-            store.syncGroupEpochStatus(group.groupId)
-        }
-    }
-
-    LaunchedEffect(group.groupId, group.isAdmin, epochStatus?.hasQueued) {
-        if (group.isAdmin && epochStatus?.hasQueued == true) {
-            while (true) {
-                delay(StoreAndForwardManager.GROUP_UPDATE_RETRY_INTERVAL_MILLIS)
-                store.resendQueuedGroupUpdatesIfDue(group.groupId)
+            withContext(Dispatchers.IO) {
+                store.syncGroupEpochStatus(group.groupId)
             }
         }
     }
@@ -297,24 +294,34 @@ fun ManageGroupDialog(
                                 null
                             },
                             onAction = {
-                                val report = store.removeAndRotate(group.groupId, member)
-                                onNotice(
-                                    when {
-                                        report == null ->
-                                            context.getString(R.string.group_remove_failed)
-                                        report.isComplete ->
-                                            context.getString(
-                                                R.string.group_remove_queued,
-                                                report.invitesSent
-                                            )
-                                        else ->
-                                            context.getString(
-                                                R.string.group_remove_queued_partial,
-                                                report.invitesSent,
-                                                report.unreachable.size
-                                            )
+                                if (opInFlight) return@MemberRow
+                                opInFlight = true
+                                scope.launch {
+                                    try {
+                                        val report = withContext(Dispatchers.IO) {
+                                            store.removeAndRotate(group.groupId, member)
+                                        }
+                                        onNotice(
+                                            when {
+                                                report == null ->
+                                                    context.getString(R.string.group_remove_failed)
+                                                report.isComplete ->
+                                                    context.getString(
+                                                        R.string.group_remove_queued,
+                                                        report.invitesSent
+                                                    )
+                                                else ->
+                                                    context.getString(
+                                                        R.string.group_remove_queued_partial,
+                                                        report.invitesSent,
+                                                        report.unreachable.size
+                                                    )
+                                            }
+                                        )
+                                    } finally {
+                                        opInFlight = false
                                     }
-                                )
+                                }
                             }
                         )
                     }
@@ -324,25 +331,36 @@ fun ManageGroupDialog(
                     if (epochStatus != null && epochStatus.pendingCount > 0) {
                         Spacer(Modifier.height(6.dp))
                         TextButton(
+                            enabled = !opInFlight,
                             onClick = {
-                                val report = store.resendGroupUpdates(group.groupId)
-                                onNotice(
-                                    when {
-                                        report == null ->
-                                            context.getString(R.string.group_resend_failed)
-                                        report.isComplete ->
-                                            context.getString(
-                                                R.string.group_resend_queued,
-                                                report.invitesSent
-                                            )
-                                        else ->
-                                            context.getString(
-                                                R.string.group_resend_queued_partial,
-                                                report.invitesSent,
-                                                report.unreachable.size
-                                            )
+                                if (opInFlight) return@TextButton
+                                opInFlight = true
+                                scope.launch {
+                                    try {
+                                        val report = withContext(Dispatchers.IO) {
+                                            store.resendGroupUpdates(group.groupId)
+                                        }
+                                        onNotice(
+                                            when {
+                                                report == null ->
+                                                    context.getString(R.string.group_resend_failed)
+                                                report.isComplete ->
+                                                    context.getString(
+                                                        R.string.group_resend_queued,
+                                                        report.invitesSent
+                                                    )
+                                                else ->
+                                                    context.getString(
+                                                        R.string.group_resend_queued_partial,
+                                                        report.invitesSent,
+                                                        report.unreachable.size
+                                                    )
+                                            }
+                                        )
+                                    } finally {
+                                        opInFlight = false
                                     }
-                                )
+                                }
                             }
                         ) {
                             Text(
@@ -383,29 +401,39 @@ fun ManageGroupDialog(
                                     trailingColor = if (peer.isVerified) EmergencyGreen else TextMuted,
                                     actionLabel = "Add",
                                     onAction = {
-                                        val report = store.addToGroup(group.groupId, peer.nodeId)
-                                        onNotice(
-                                            when {
-                                                report == null ->
-                                                    context.getString(
-                                                        R.string.group_add_failed,
-                                                        peer.displayName
-                                                    )
-                                                report.isComplete ->
-                                                    context.getString(
-                                                        R.string.group_add_queued,
-                                                        peer.displayName,
-                                                        report.invitesSent
-                                                    )
-                                                else ->
-                                                    context.getString(
-                                                        R.string.group_add_queued_partial,
-                                                        peer.displayName,
-                                                        report.invitesSent,
-                                                        report.unreachable.size
-                                                    )
+                                        if (opInFlight) return@MemberRow
+                                        opInFlight = true
+                                        scope.launch {
+                                            try {
+                                                val report = withContext(Dispatchers.IO) {
+                                                    store.addToGroup(group.groupId, peer.nodeId)
+                                                }
+                                                onNotice(
+                                                    when {
+                                                        report == null ->
+                                                            context.getString(
+                                                                R.string.group_add_failed,
+                                                                peer.displayName
+                                                            )
+                                                        report.isComplete ->
+                                                            context.getString(
+                                                                R.string.group_add_queued,
+                                                                peer.displayName,
+                                                                report.invitesSent
+                                                            )
+                                                        else ->
+                                                            context.getString(
+                                                                R.string.group_add_queued_partial,
+                                                                peer.displayName,
+                                                                report.invitesSent,
+                                                                report.unreachable.size
+                                                            )
+                                                    }
+                                                )
+                                            } finally {
+                                                opInFlight = false
                                             }
-                                        )
+                                        }
                                     }
                                 )
                             }
@@ -414,25 +442,36 @@ fun ManageGroupDialog(
 
                     Spacer(Modifier.height(10.dp))
                     TextButton(
+                        enabled = !opInFlight,
                         onClick = {
-                            val report = store.rekeyGroup(group.groupId)
-                            onNotice(
-                                when {
-                                    report == null ->
-                                        context.getString(R.string.group_rekey_failed)
-                                    report.isComplete ->
-                                        context.getString(
-                                            R.string.group_rekey_queued,
-                                            report.invitesSent
-                                        )
-                                    else ->
-                                        context.getString(
-                                            R.string.group_rekey_queued_partial,
-                                            report.invitesSent,
-                                            report.unreachable.size
-                                        )
+                            if (opInFlight) return@TextButton
+                            opInFlight = true
+                            scope.launch {
+                                try {
+                                    val report = withContext(Dispatchers.IO) {
+                                        store.rekeyGroup(group.groupId)
+                                    }
+                                    onNotice(
+                                        when {
+                                            report == null ->
+                                                context.getString(R.string.group_rekey_failed)
+                                            report.isComplete ->
+                                                context.getString(
+                                                    R.string.group_rekey_queued,
+                                                    report.invitesSent
+                                                )
+                                            else ->
+                                                context.getString(
+                                                    R.string.group_rekey_queued_partial,
+                                                    report.invitesSent,
+                                                    report.unreachable.size
+                                                )
+                                        }
+                                    )
+                                } finally {
+                                    opInFlight = false
                                 }
-                            )
+                            }
                         }
                     ) {
                         Text(

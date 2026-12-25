@@ -9,9 +9,11 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -97,6 +99,13 @@ data class GroupEpochStatus(
         get() = members.any { it.state == MemberEpochState.QUEUED }
 }
 
+/** Separate custody pools so transit traffic and group invites cannot evict user SOS/chat. */
+enum class CustodyClass {
+    TRANSIT,
+    ORIGINATED,
+    GROUP_INVITE
+}
+
 /**
  * A packet retained in local custody for store-and-forward mesh propagation.
  *
@@ -112,7 +121,10 @@ data class CustodyPacket(
     val originated: Boolean = false,
     val expiryMillis: Long? = if (originated) null else createdAtMillis + StoreAndForwardManager.DEFAULT_CUSTODY_TTL_MILLIS,
     val localMsgId: String? = null,
-    val deliveredPeers: MutableSet<String> = Collections.synchronizedSet(mutableSetOf<String>())
+    val deliveredPeers: MutableSet<String> = Collections.synchronizedSet(mutableSetOf<String>()),
+    val custodyClass: CustodyClass = if (originated) CustodyClass.ORIGINATED else CustodyClass.TRANSIT,
+    val groupInviteGroupId: String? = null,
+    val groupInviteGeneration: Int? = null
 ) {
     fun isExpired(nowMillis: Long = System.currentTimeMillis()): Boolean =
         expiryMillis != null && nowMillis >= expiryMillis
@@ -155,11 +167,14 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     private val peerStore = ConcurrentHashMap<String, PeerNodeEntity>()
     private val groupStore = ConcurrentHashMap<String, GroupEntity>()
     private val groupEpochStatusStore = ConcurrentHashMap<String, GroupEpochStatus>()
+    private val groupInviteGenerations = ConcurrentHashMap<String, AtomicInteger>()
     private val lastGroupResendMillis = ConcurrentHashMap<String, Long>()
+    private val groupRetryAttempts = ConcurrentHashMap<String, Int>()
     private val custodyStore = ConcurrentHashMap<String, CustodyPacket>()
     private val custodyOrder = ConcurrentLinkedQueue<String>()
     private val custodyLock = Any()
     private val wipeGeneration = AtomicInteger(0)
+    private val pendingRetryFuture = AtomicReference<ScheduledFuture<*>?>(null)
 
     private val _messagesFlow = MutableStateFlow<List<MessageEntity>>(emptyList())
     val messagesFlow: StateFlow<List<MessageEntity>> = _messagesFlow.asStateFlow()
@@ -209,23 +224,32 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     internal var addToGroupInvoker: (String, String) -> String? =
         MeshCoreBridge::addToGroup
     internal var resendGroupUpdatesInvoker: (String) -> String? =
-        MeshCoreBridge::resendGroupUpdates
+        defaultResendGroupUpdatesInvoker
     internal var removeAndRotateInvoker: (String, String) -> String? =
         MeshCoreBridge::removeAndRotate
     internal var rekeyGroupInvoker: (String) -> String? =
         MeshCoreBridge::rekeyGroup
     internal var groupEpochStatusInvoker: (String) -> String? =
-        MeshCoreBridge::groupEpochStatusJson
+        defaultGroupEpochStatusInvoker
     internal var hasSessionInvoker: (String) -> Boolean =
         MeshCoreBridge::hasSession
     internal var groupsJsonInvoker: () -> String? =
-        MeshCoreBridge::groupsJson
+        defaultGroupsJsonInvoker
     internal var groupInviteScheduler: (delayMillis: Long, task: () -> Unit) -> Unit =
         { delayMillis, task ->
             try {
                 paceExecutor.schedule(task, delayMillis, TimeUnit.MILLISECONDS)
             } catch (e: Exception) {
                 Log.w(TAG, "Could not schedule paced group invite.", e)
+            }
+        }
+    internal var groupRetryScheduler: (delayMillis: Long, task: () -> Unit) -> ScheduledFuture<*>? =
+        { delayMillis, task ->
+            try {
+                paceExecutor.schedule(task, delayMillis, TimeUnit.MILLISECONDS)
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not schedule group retry timer.", e)
+                null
             }
         }
     @androidx.annotation.VisibleForTesting
@@ -237,6 +261,7 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         messageStore.putAll(EncryptedMessageStore.load(context).associateBy { it.msgId })
         publishMessages()
         syncGroups()
+        resendQueuedGroupsOnStartup()
     }
 
     companion object {
@@ -253,9 +278,12 @@ class StoreAndForwardManager private constructor(private val context: Context) {
 
         /**
          * Maximum number of device-originated packets retained in custody.
-         * Tracked separately so relayed traffic can never evict the user's own SOS or chat.
+         * Tracked separately so relayed traffic and group invites can never evict the user's own SOS or chat.
          */
         const val MAX_ORIGINATED_CUSTODY_PACKETS = 256
+
+        /** Separate cap for group epoch invites so resends never crowd out SOS or chat. */
+        const val MAX_GROUP_INVITE_CUSTODY_PACKETS = 256
 
         /** Relays allow a burst of 10 packets per sender before enforcing 2 packets/sec. */
         const val GROUP_INVITE_BURST_LIMIT = 10
@@ -263,8 +291,20 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         /** Safe spacing beyond 10 packets (just under 2 packets/sec). */
         const val GROUP_INVITE_PACE_MILLIS = 550L
 
-        /** Minimum gap between automatic retries of queued group key updates. */
-        const val GROUP_UPDATE_RETRY_INTERVAL_MILLIS = 60_000L
+        /** Base gap between automatic retries of queued group key updates (5 min, exponential backoff). */
+        const val GROUP_UPDATE_RETRY_INTERVAL_MILLIS = 5 * 60_000L
+
+        /** Upper cap for automatic group key update retry backoff (30 min). */
+        const val MAX_GROUP_UPDATE_RETRY_INTERVAL_MILLIS = 30 * 60_000L
+
+        @androidx.annotation.VisibleForTesting
+        internal var defaultGroupsJsonInvoker: () -> String? = MeshCoreBridge::groupsJson
+
+        @androidx.annotation.VisibleForTesting
+        internal var defaultGroupEpochStatusInvoker: (String) -> String? = MeshCoreBridge::groupEpochStatusJson
+
+        @androidx.annotation.VisibleForTesting
+        internal var defaultResendGroupUpdatesInvoker: (String) -> String? = MeshCoreBridge::resendGroupUpdates
 
         @Volatile
         private var INSTANCE: StoreAndForwardManager? = null
@@ -277,7 +317,15 @@ class StoreAndForwardManager private constructor(private val context: Context) {
 
         @androidx.annotation.VisibleForTesting
         fun resetForTesting() {
+            INSTANCE?.pendingRetryFuture?.getAndSet(null)?.cancel(false)
             INSTANCE = null
+        }
+
+        @androidx.annotation.VisibleForTesting
+        fun resetBridgeHooksForTesting() {
+            defaultGroupsJsonInvoker = MeshCoreBridge::groupsJson
+            defaultGroupEpochStatusInvoker = MeshCoreBridge::groupEpochStatusJson
+            defaultResendGroupUpdatesInvoker = MeshCoreBridge::resendGroupUpdates
         }
     }
 
@@ -389,11 +437,23 @@ class StoreAndForwardManager private constructor(private val context: Context) {
      * every member (old and new), so existing members learn about the new peer
      * and the new peer cannot read earlier traffic.
      *
-     * Returns null when nothing changed (not the group admin, or no pairwise
-     * session with the peer yet).
+     * Adding an already-present member returns a single resend for the current
+     * epoch and does not cancel pending invites for other members.
+     *
+     * Returns null when nothing changed (not the group admin, no pairwise
+     * session with the peer yet, or unable to reserve nonces durably).
      */
-    fun addToGroup(groupIdHex: String, peerIdHex: String): GroupRekeyReport? =
-        applyRekey(addToGroupInvoker(groupIdHex, peerIdHex))
+    fun addToGroup(groupIdHex: String, peerIdHex: String): GroupRekeyReport? {
+        val wasAlreadyMember = groupStore[groupIdHex]?.members?.contains(peerIdHex) == true
+        val previousEpoch = groupStore[groupIdHex]?.epoch
+        return applyRekey(
+            groupIdHex = groupIdHex,
+            json = addToGroupInvoker(groupIdHex, peerIdHex),
+            supersedeExisting = !wasAlreadyMember,
+            previousEpoch = previousEpoch,
+            resetBackoff = !wasAlreadyMember
+        )
+    }
 
     /**
      * Deprecated wrapper kept so any remaining caller goes through [addToGroup]
@@ -408,15 +468,23 @@ class StoreAndForwardManager private constructor(private val context: Context) {
 
     /**
      * Rebuilds and queues the current epoch's invite for every member who has
-     * not confirmed it yet. Call when a new session opens or on a slow retry timer.
+     * not confirmed it yet, superseding any earlier pending batch for this group.
      */
-    fun resendGroupUpdates(groupIdHex: String): GroupRekeyReport? =
-        applyRekey(resendGroupUpdatesInvoker(groupIdHex))
+    fun resendGroupUpdates(
+        groupIdHex: String,
+        resetBackoff: Boolean = true
+    ): GroupRekeyReport? = applyRekey(
+        groupIdHex = groupIdHex,
+        json = resendGroupUpdatesInvoker(groupIdHex),
+        supersedeExisting = true,
+        resetBackoff = resetBackoff
+    )
 
     /**
      * Slow-timer retry for groups with queued (unconfirmed) epoch updates.
-     * Skips resends inside [GROUP_UPDATE_RETRY_INTERVAL_MILLIS] so UI ticks
-     * cannot flood the relay bucket.
+     * Uses exponential backoff starting at [GROUP_UPDATE_RETRY_INTERVAL_MILLIS]
+     * (capped at [MAX_GROUP_UPDATE_RETRY_INTERVAL_MILLIS]) so retries do not
+     * flood the mesh.
      */
     fun resendQueuedGroupUpdatesIfDue(
         groupIdHex: String,
@@ -424,10 +492,61 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     ): GroupRekeyReport? {
         val status = groupEpochStatusStore[groupIdHex] ?: return null
         if (!status.hasQueued) return null
+        val attempt = groupRetryAttempts[groupIdHex] ?: 0
+        val interval = retryIntervalForAttempt(attempt)
         val last = lastGroupResendMillis[groupIdHex] ?: 0L
-        if (nowMillis - last < GROUP_UPDATE_RETRY_INTERVAL_MILLIS) return null
+        if (last > 0L && nowMillis - last < interval) return null
         lastGroupResendMillis[groupIdHex] = nowMillis
-        return resendGroupUpdates(groupIdHex)
+        groupRetryAttempts[groupIdHex] = (attempt + 1).coerceAtMost(3)
+        return resendGroupUpdates(groupIdHex, resetBackoff = false)
+    }
+
+    private fun retryIntervalForAttempt(attempt: Int): Long =
+        (GROUP_UPDATE_RETRY_INTERVAL_MILLIS * (1L shl attempt.coerceIn(0, 3)))
+            .coerceAtMost(MAX_GROUP_UPDATE_RETRY_INTERVAL_MILLIS)
+
+    /**
+     * Custody is in memory only, so after a process restart any admin group
+     * whose core status is `Queued` has lost its outbound invite packets.
+     * Rebuild them immediately at startup and arm the store-owned retry timer.
+     */
+    private fun resendQueuedGroupsOnStartup(nowMillis: Long = System.currentTimeMillis()) {
+        val queuedIds = groupEpochStatusStore.values
+            .filter { it.hasQueued }
+            .map { it.groupId }
+        for (groupId in queuedIds) {
+            lastGroupResendMillis[groupId] = nowMillis
+            groupRetryAttempts[groupId] = 1
+            resendGroupUpdates(groupId, resetBackoff = false)
+        }
+        ensureGroupRetryTimerScheduled()
+    }
+
+    private fun ensureGroupRetryTimerScheduled() {
+        val nextDelay = groupEpochStatusStore.values
+            .filter { it.hasQueued }
+            .minOfOrNull { retryIntervalForAttempt(groupRetryAttempts[it.groupId] ?: 0) }
+            ?: return
+        val generation = wipeGeneration.get()
+        if (pendingRetryFuture.get()?.let { !it.isDone && !it.isCancelled } == true) return
+        lateinit var task: () -> Unit
+        task = {
+            if (wipeGeneration.get() == generation) {
+                pendingRetryFuture.set(null)
+                val now = System.currentTimeMillis()
+                val queuedIds = groupEpochStatusStore.values
+                    .filter { it.hasQueued }
+                    .map { it.groupId }
+                for (groupId in queuedIds) {
+                    resendQueuedGroupUpdatesIfDue(groupId, nowMillis = now)
+                }
+                ensureGroupRetryTimerScheduled()
+            }
+        }
+        val scheduled = groupRetryScheduler(nextDelay, task)
+        if (scheduled != null && !pendingRetryFuture.compareAndSet(null, scheduled)) {
+            scheduled.cancel(false)
+        }
     }
 
     /** Returns the cached admin-only epoch status for [groupIdHex], if known. */
@@ -478,10 +597,16 @@ class StoreAndForwardManager private constructor(private val context: Context) {
      * cannot read anything sent afterwards — the recovery flow for a seized or
      * compromised device.
      *
-     * The report names members with no session who could not have an update queued.
+     * Supersedes any pending invite batch (including paced tasks) for the group
+     * so stale invites from the previous epoch stop flooding immediately.
      */
     fun removeAndRotate(groupIdHex: String, peerIdHex: String): GroupRekeyReport? =
-        applyRekey(removeAndRotateInvoker(groupIdHex, peerIdHex))
+        applyRekey(
+            groupIdHex = groupIdHex,
+            json = removeAndRotateInvoker(groupIdHex, peerIdHex),
+            supersedeExisting = true,
+            resetBackoff = true
+        )
 
     /** Alias for [removeAndRotate]. */
     fun removeFromGroup(groupIdHex: String, peerIdHex: String): GroupRekeyReport? =
@@ -493,9 +618,20 @@ class StoreAndForwardManager private constructor(private val context: Context) {
      * when a device may have been taken.
      */
     fun rekeyGroup(groupIdHex: String): GroupRekeyReport? =
-        applyRekey(rekeyGroupInvoker(groupIdHex))
+        applyRekey(
+            groupIdHex = groupIdHex,
+            json = rekeyGroupInvoker(groupIdHex),
+            supersedeExisting = true,
+            resetBackoff = true
+        )
 
-    private fun applyRekey(json: String?): GroupRekeyReport? {
+    private fun applyRekey(
+        groupIdHex: String,
+        json: String?,
+        supersedeExisting: Boolean,
+        previousEpoch: Int? = null,
+        resetBackoff: Boolean = true
+    ): GroupRekeyReport? {
         if (json == null) return null
         return try {
             val obj = JSONObject(json)
@@ -506,8 +642,25 @@ class StoreAndForwardManager private constructor(private val context: Context) {
             val unreachable = (0 until unreachableArray.length())
                 .map { unreachableArray.getString(it) }
 
-            enqueueGroupInvitePackets(packets)
             syncGroups()
+            val afterEpoch = groupStore[groupIdHex]?.epoch
+            val epochChanged = previousEpoch != null && afterEpoch != null && afterEpoch != previousEpoch
+            val shouldSupersede = supersedeExisting || epochChanged
+            val batchGeneration = if (shouldSupersede) {
+                clearGroupInvites(groupIdHex)
+            } else {
+                currentGroupInviteGeneration(groupIdHex)
+            }
+            if (resetBackoff) {
+                groupRetryAttempts.remove(groupIdHex)
+                lastGroupResendMillis[groupIdHex] = System.currentTimeMillis()
+            }
+
+            val status = groupEpochStatusStore[groupIdHex]
+            if (status == null || status.pendingCount > 0) {
+                enqueueGroupInvitePackets(groupIdHex, batchGeneration, packets)
+            }
+            ensureGroupRetryTimerScheduled()
             schedulePersist()
             GroupRekeyReport(invitesSent = packets.size, unreachable = unreachable)
         } catch (e: Exception) {
@@ -516,11 +669,37 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         }
     }
 
+    private fun currentGroupInviteGeneration(groupIdHex: String): Int =
+        groupInviteGenerations.computeIfAbsent(groupIdHex) { AtomicInteger(0) }.get()
+
     /**
-     * Enqueues group key updates within the relay's per-sender burst (10) and
-     * steady-state rate (2/sec), preventing large rotations from throttling themselves.
+     * Removes every queued group invite for [groupIdHex] and advances its
+     * generation so pending paced tasks from earlier batches become no-ops.
      */
-    private fun enqueueGroupInvitePackets(packets: List<ByteArray>) {
+    private fun clearGroupInvites(groupIdHex: String): Int {
+        val nextGeneration = groupInviteGenerations
+            .computeIfAbsent(groupIdHex) { AtomicInteger(0) }
+            .incrementAndGet()
+        synchronized(custodyLock) {
+            custodyStore.entries.removeIf {
+                it.value.custodyClass == CustodyClass.GROUP_INVITE &&
+                    it.value.groupInviteGroupId == groupIdHex
+            }
+            custodyOrder.removeIf { !custodyStore.containsKey(it) }
+        }
+        return nextGeneration
+    }
+
+    /**
+     * Enqueues group key updates in the dedicated [CustodyClass.GROUP_INVITE] pool
+     * (so invites can never evict SOS or chat), spaced past the 10-packet burst
+     * and gated by both wipe generation and group invite batch generation.
+     */
+    private fun enqueueGroupInvitePackets(
+        groupIdHex: String,
+        batchGeneration: Int,
+        packets: List<ByteArray>
+    ) {
         val generation = wipeGeneration.get()
         packets.forEachIndexed { index, packet ->
             if (index < GROUP_INVITE_BURST_LIMIT) {
@@ -528,17 +707,25 @@ class StoreAndForwardManager private constructor(private val context: Context) {
                     packet = packet,
                     sourceAddress = null,
                     originated = true,
-                    ttlMillis = null
+                    ttlMillis = null,
+                    custodyClass = CustodyClass.GROUP_INVITE,
+                    groupInviteGroupId = groupIdHex,
+                    groupInviteGeneration = batchGeneration
                 )
             } else {
                 val delayMs = (index - GROUP_INVITE_BURST_LIMIT + 1) * GROUP_INVITE_PACE_MILLIS
                 groupInviteScheduler(delayMs) {
-                    if (wipeGeneration.get() == generation) {
+                    if (wipeGeneration.get() == generation &&
+                        currentGroupInviteGeneration(groupIdHex) == batchGeneration
+                    ) {
                         addCustodyPacket(
                             packet = packet,
                             sourceAddress = null,
                             originated = true,
-                            ttlMillis = null
+                            ttlMillis = null,
+                            custodyClass = CustodyClass.GROUP_INVITE,
+                            groupInviteGroupId = groupIdHex,
+                            groupInviteGeneration = batchGeneration
                         )
                     }
                 }
@@ -546,10 +733,13 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         }
     }
 
-    /** Leaves a group, deleting its key from this device. */
+    /** Leaves a group, deleting its key from this device and clearing pending invites. */
     fun leaveGroup(groupIdHex: String): Boolean {
         val left = MeshCoreBridge.leaveGroup(groupIdHex)
         if (left) {
+            clearGroupInvites(groupIdHex)
+            groupRetryAttempts.remove(groupIdHex)
+            lastGroupResendMillis.remove(groupIdHex)
             syncGroups()
             schedulePersist()
         }
@@ -597,6 +787,13 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         return try {
             val status = parseGroupEpochStatus(jsonStr)
             groupEpochStatusStore[status.groupId] = status
+            if (status.pendingCount == 0) {
+                clearGroupInvites(status.groupId)
+                groupRetryAttempts.remove(status.groupId)
+                lastGroupResendMillis.remove(status.groupId)
+            } else if (status.hasQueued) {
+                ensureGroupRetryTimerScheduled()
+            }
             _groupEpochStatusesFlow.value = groupEpochStatusStore.toMap()
             status
         } catch (e: Exception) {
@@ -608,6 +805,12 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     /** Refreshes epoch statuses for every admin-owned group and prunes stale entries. */
     fun syncGroupEpochStatuses() {
         val adminIds = groupStore.values.filter { it.isAdmin }.map { it.groupId }.toSet()
+        val removedIds = groupEpochStatusStore.keys - adminIds
+        for (removedId in removedIds) {
+            clearGroupInvites(removedId)
+            groupRetryAttempts.remove(removedId)
+            lastGroupResendMillis.remove(removedId)
+        }
         groupEpochStatusStore.keys.retainAll(adminIds)
         for (groupId in adminIds) {
             val jsonStr = groupEpochStatusInvoker(groupId)
@@ -618,11 +821,17 @@ class StoreAndForwardManager private constructor(private val context: Context) {
             try {
                 val status = parseGroupEpochStatus(jsonStr)
                 groupEpochStatusStore[status.groupId] = status
+                if (status.pendingCount == 0) {
+                    clearGroupInvites(status.groupId)
+                    groupRetryAttempts.remove(status.groupId)
+                    lastGroupResendMillis.remove(status.groupId)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Could not parse group epoch status for $groupId.", e)
             }
         }
         _groupEpochStatusesFlow.value = groupEpochStatusStore.toMap()
+        ensureGroupRetryTimerScheduled()
     }
 
     private fun parseGroupEpochStatus(jsonStr: String): GroupEpochStatus {
@@ -705,18 +914,39 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         sourceAddress: String? = null,
         originated: Boolean = false,
         ttlMillis: Long? = if (originated) null else DEFAULT_CUSTODY_TTL_MILLIS,
-        localMsgId: String? = null
+        localMsgId: String? = null,
+        custodyClass: CustodyClass = if (originated) CustodyClass.ORIGINATED else CustodyClass.TRANSIT,
+        groupInviteGroupId: String? = null,
+        groupInviteGeneration: Int? = null
     ): CustodyPacket {
         val now = System.currentTimeMillis()
         val id = packetHash(packet)
         val droppedIds = mutableListOf<String>()
         val result = synchronized(custodyLock) {
+            if (custodyClass == CustodyClass.GROUP_INVITE &&
+                groupInviteGroupId != null &&
+                groupInviteGeneration != null &&
+                currentGroupInviteGeneration(groupInviteGroupId) != groupInviteGeneration
+            ) {
+                return@synchronized CustodyPacket(
+                    packetId = id,
+                    bytes = packet,
+                    sourceAddress = sourceAddress,
+                    createdAtMillis = now,
+                    originated = originated,
+                    expiryMillis = ttlMillis?.let { now + it },
+                    localMsgId = localMsgId,
+                    custodyClass = custodyClass,
+                    groupInviteGroupId = groupInviteGroupId,
+                    groupInviteGeneration = groupInviteGeneration
+                )
+            }
             droppedIds += pruneExpiredCustodyLocked(now)
             val existing = custodyStore[id]
             if (existing != null) {
                 return@synchronized existing
             }
-            evictIfAtCapLocked(originated)?.let { droppedIds += it }
+            evictIfAtCapLocked(custodyClass)?.let { droppedIds += it }
             val cp = CustodyPacket(
                 packetId = id,
                 bytes = packet,
@@ -724,7 +954,10 @@ class StoreAndForwardManager private constructor(private val context: Context) {
                 createdAtMillis = now,
                 originated = originated,
                 expiryMillis = ttlMillis?.let { now + it },
-                localMsgId = localMsgId
+                localMsgId = localMsgId,
+                custodyClass = custodyClass,
+                groupInviteGroupId = groupInviteGroupId,
+                groupInviteGeneration = groupInviteGeneration
             )
             custodyStore[id] = cp
             custodyOrder.add(id)
@@ -737,7 +970,7 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     /**
      * Restores an uncompleted packet snapshot after a failed or interrupted transfer,
      * preserving its original source, expiry, origin, and delivered-peer tracking.
-     * Expired packets are never resurrected with a fresh TTL.
+     * Expired packets and superseded group invites are never resurrected.
      */
     fun requeueCustodySnapshot(snapshot: CustodyPacket, nowMillis: Long = System.currentTimeMillis()) {
         val droppedIds = mutableListOf<String>()
@@ -747,10 +980,17 @@ class StoreAndForwardManager private constructor(private val context: Context) {
                 snapshot.localMsgId?.let { droppedIds += it }
                 return@synchronized
             }
+            if (snapshot.custodyClass == CustodyClass.GROUP_INVITE &&
+                snapshot.groupInviteGroupId != null &&
+                snapshot.groupInviteGeneration != null &&
+                currentGroupInviteGeneration(snapshot.groupInviteGroupId) != snapshot.groupInviteGeneration
+            ) {
+                return@synchronized
+            }
             if (custodyStore.containsKey(snapshot.packetId)) {
                 return@synchronized
             }
-            evictIfAtCapLocked(snapshot.originated)?.let { droppedIds += it }
+            evictIfAtCapLocked(snapshot.custodyClass)?.let { droppedIds += it }
             custodyStore[snapshot.packetId] = snapshot
             custodyOrder.add(snapshot.packetId)
         }
@@ -758,15 +998,18 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     }
 
     /**
-     * Evicts the oldest packet of the same origin class when that class is full.
-     * Transit traffic can only evict transit packets; originated packets are never
-     * displaced by relayed packets.
+     * Evicts the oldest packet of the same [CustodyClass] when that pool is full.
+     * Transit traffic and group invites can never displace user SOS or chat packets.
      *
      * Must be called while holding [custodyLock].
      */
-    private fun evictIfAtCapLocked(originated: Boolean): String? {
-        val cap = if (originated) MAX_ORIGINATED_CUSTODY_PACKETS else MAX_CUSTODY_PACKETS
-        val currentCount = custodyStore.values.count { it.originated == originated }
+    private fun evictIfAtCapLocked(custodyClass: CustodyClass): String? {
+        val cap = when (custodyClass) {
+            CustodyClass.TRANSIT -> MAX_CUSTODY_PACKETS
+            CustodyClass.ORIGINATED -> MAX_ORIGINATED_CUSTODY_PACKETS
+            CustodyClass.GROUP_INVITE -> MAX_GROUP_INVITE_CUSTODY_PACKETS
+        }
+        val currentCount = custodyStore.values.count { it.custodyClass == custodyClass }
         if (currentCount < cap) return null
 
         val iter = custodyOrder.iterator()
@@ -777,7 +1020,7 @@ class StoreAndForwardManager private constructor(private val context: Context) {
                 iter.remove()
                 continue
             }
-            if (candidate.originated == originated) {
+            if (candidate.custodyClass == custodyClass) {
                 iter.remove()
                 custodyStore.remove(candidateId)
                 return candidate.localMsgId
@@ -1366,12 +1609,15 @@ class StoreAndForwardManager private constructor(private val context: Context) {
      */
     fun panicWipe() {
         wipeGeneration.incrementAndGet()
+        pendingRetryFuture.getAndSet(null)?.cancel(false)
         MeshCoreBridge.wipeSecureState()
 
         messageStore.clear()
         groupStore.clear()
         groupEpochStatusStore.clear()
+        groupInviteGenerations.clear()
         lastGroupResendMillis.clear()
+        groupRetryAttempts.clear()
         peerStore.clear()
         clearCustody()
 
