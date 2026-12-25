@@ -105,12 +105,12 @@ cannot be read by older builds, which discard them and re-handshake. This is a o
 
 The bridge now enforces both orderings, so `StoreAndForwardManager` needs no ordering logic to be safe:
 
-1. `createChat`, `inviteToGroup`, `removeFromGroup`, `rekeyGroup` and `processIncoming` **may write to disk**. Call them
-   off the main thread.
-2. **Null from `createChat` now also means the reservation could not be written.** Keep treating null as "not sent".
-   Never retry through another path.
-3. A member reported as unreachable by `removeFromGroup` or `rekeyGroup` may now mean no reservation, not only no
-   session. Keep showing it as not reached.
+1. `createChat`, `addToGroup`, `resendGroupUpdates`, `removeAndRotate`, `inviteToGroup`, `removeFromGroup`, `rekeyGroup`
+   and `processIncoming` **may write to disk**. Call them off the main thread.
+2. **Null from `createChat` or `addToGroup` now also means the reservation could not be written.** Keep treating null
+   as "not sent" (for `addToGroup`, "nothing changed": the group does not rotate). Never retry through another path.
+3. A member reported as unreachable by `resendGroupUpdates`, `removeAndRotate`, `removeFromGroup` or `rekeyGroup` may
+   now mean no reservation, not only no session. Keep showing it as not reached.
 4. `persistNow` and `schedulePersist` stay as they are, and they are no longer what protects nonces. Do not call
    `MeshCoreBridge.exportState` or `commitState` directly; only `SecureStateStore` may.
 5. Keep the outbox separate: if a process dies holding unsent ciphertext, resending that same ciphertext is safe, since

@@ -235,18 +235,25 @@ object MeshCoreBridge {
      * `{"invite_packets_hex": [...], "unreachable": [...]}`. Queue every packet.
      * That only means "queued"; [groupEpochStatusJson] says who confirmed.
      * A peer who is already a member just gets the current epoch again.
-     * Null means nothing changed: not the admin, or no session with the peer.
+     * Null means nothing changed: not the admin, no session with the peer, or the
+     * nonce reservation could not be written. May write to disk, so call it off
+     * the main thread.
      */
-    fun addToGroup(groupIdHex: String, peerIdHex: String): String? =
-        guarded { nativeAddToGroup(groupIdHex, peerIdHex) }
+    fun addToGroup(groupIdHex: String, peerIdHex: String): String? = guarded {
+        ensureNonceReservation()
+        nativeAddToGroup(groupIdHex, peerIdHex)
+    }
 
     /**
      * Rebuilds the current epoch's invite for every member who has not confirmed it,
      * for after a lost packet or a new session. Same JSON as [addToGroup]. The
      * caller decides when to retry; nothing is sent unless these packets are queued.
+     * May write to disk, so call it off the main thread.
      */
-    fun resendGroupUpdates(groupIdHex: String): String? =
-        guarded { nativeResendGroupUpdates(groupIdHex) }
+    fun resendGroupUpdates(groupIdHex: String): String? = guarded {
+        ensureNonceReservation()
+        nativeResendGroupUpdates(groupIdHex)
+    }
 
     /**
      * Admin only; null otherwise. Each other member's standing on the current epoch:
@@ -262,10 +269,13 @@ object MeshCoreBridge {
     /**
      * Removes a member and rotates the group key: the recovery for a seized or
      * compromised device. The removed member is sent nothing. Same JSON as
-     * [addToGroup], with one invite per remaining member.
+     * [addToGroup], with one invite per remaining member. May write to disk, so
+     * call it off the main thread.
      */
-    fun removeAndRotate(groupIdHex: String, peerIdHex: String): String? =
-        guarded { nativeRemoveFromGroup(groupIdHex, peerIdHex) }
+    fun removeAndRotate(groupIdHex: String, peerIdHex: String): String? = guarded {
+        ensureNonceReservation()
+        nativeRemoveFromGroup(groupIdHex, peerIdHex)
+    }
 
     /**
      * Adds a peer to a group, returning the invite packet to send. Null means

@@ -485,8 +485,9 @@ impl MeshNode {
     ///
     /// Every member has to hear about the change or they will reject the new
     /// member's messages, and rotating means the new member gets no key to traffic
-    /// recorded before they joined. Without a session to the peer this fails before
-    /// anything rotates, so an add that cannot happen costs the group nothing.
+    /// recorded before they joined. Without a session to the peer, or without a
+    /// durable nonce reservation for it, this fails before anything rotates, so an
+    /// add that cannot happen costs the group nothing.
     /// A peer who is already a member just gets the current epoch again.
     pub fn add_to_group(
         &self,
@@ -504,9 +505,7 @@ impl MeshNode {
         if already_member {
             return self.distribute_group_key(group_id, &[peer_id]);
         }
-        if !self.has_session_with(&peer_id) {
-            return Err(MeshError::NoSession);
-        }
+        self.ensure_can_send_to(&peer_id)?;
         let recipients = {
             let mut groups = self.groups.lock().expect("group mutex poisoned");
             groups.add_member_and_rekey(group_id, &self.node_id, peer_id)?
@@ -541,14 +540,7 @@ impl MeshNode {
         }
         // Before the membership changes: a member added with no invite on its way
         // would be a member who can never read anything.
-        self.sessions
-            .lock()
-            .expect("session mutex poisoned")
-            .can_send_to(&peer_id)
-            .map_err(|e| match e {
-                CryptoError::NoSession => MeshError::NoSession,
-                other => MeshError::Crypto(other),
-            })?;
+        self.ensure_can_send_to(&peer_id)?;
 
         let (epoch, invite_bytes) = {
             let mut groups = self.groups.lock().expect("group mutex poisoned");
@@ -563,6 +555,20 @@ impl MeshNode {
         let packet = self.sealed_invite_packet(peer_id, &invite_bytes)?;
         self.record_invite_sent(&packet, group_id, epoch);
         Ok(packet)
+    }
+
+    /// Refuses unless a pairwise message to `peer` could be encrypted right now:
+    /// a session, and counters a durable write already covers. Membership code
+    /// calls it before changing anything, so a refusal leaves the group as it was.
+    fn ensure_can_send_to(&self, peer: &[u8; 16]) -> Result<(), MeshError> {
+        self.sessions
+            .lock()
+            .expect("session mutex poisoned")
+            .can_send_to(peer)
+            .map_err(|e| match e {
+                CryptoError::NoSession => MeshError::NoSession,
+                other => MeshError::Crypto(other),
+            })
     }
 
     fn record_invite_sent(&self, packet: &Packet, group_id: &[u8; 16], epoch: u32) {
@@ -2240,6 +2246,9 @@ mod tests {
         let restored = MeshNode::from_secret_key(&alice.secret_key_bytes());
         restored.import_secure_state(&key, &old_format).unwrap();
         assert_eq!(state_of(&restored, &gid, &bob), MemberEpochState::NotSent);
+        // A restored session spends nothing until a durable write (A-101); the
+        // bridge does this write before every resend.
+        persist(&restored, &key);
         assert_eq!(
             restored.resend_group_updates(&gid).unwrap().invites.len(),
             2
@@ -2726,6 +2735,40 @@ mod tests {
                 .is_member(&bob.node_id),
             "a member with no invite on its way could never read anything"
         );
+    }
+
+    /// `add_to_group` rotates the key, so refusing after the rotation would leave the
+    /// admin alone on an epoch that no invite could carry to anyone.
+    #[test]
+    fn an_add_is_refused_before_the_group_rotates() {
+        let key = [19u8; 32];
+        let (alice, bob) = (MeshNode::new(), MeshNode::new());
+        handshake(&alice, &bob);
+        let gid = alice.create_group("affinity").unwrap();
+
+        let on_disk = persist(&alice, &key);
+        let alice_after = restart_from(&alice, &key, &on_disk);
+        let epoch = |node: &MeshNode| node.groups.lock().unwrap().get(&gid).unwrap().epoch;
+        let before = epoch(&alice_after);
+
+        assert!(matches!(
+            alice_after.add_to_group(&gid, bob.node_id),
+            Err(MeshError::Crypto(CryptoError::NonceReservationExhausted))
+        ));
+        assert_eq!(epoch(&alice_after), before, "nothing may rotate");
+        assert!(!alice_after
+            .groups
+            .lock()
+            .unwrap()
+            .get(&gid)
+            .unwrap()
+            .is_member(&bob.node_id));
+
+        // Once the reservation is durable, the same add goes through.
+        persist(&alice_after, &key);
+        let update = alice_after.add_to_group(&gid, bob.node_id).unwrap();
+        assert!(update.unreachable.is_empty());
+        assert_eq!(update.invites.len(), 1);
     }
 
     #[test]
