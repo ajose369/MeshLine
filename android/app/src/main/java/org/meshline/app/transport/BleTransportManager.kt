@@ -31,6 +31,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import org.meshline.app.bridge.MeshCoreBridge
+import org.meshline.app.db.CustodyPacket
 import org.meshline.app.db.StoreAndForwardManager
 import org.meshline.app.permissions.MeshPermissions
 
@@ -90,7 +91,8 @@ class BleTransportManager(private val context: Context) {
         @Volatile var acknowledgedIndex: Int = -1,
         val characteristic: BluetoothGattCharacteristic,
         var timeoutRunnable: Runnable? = null,
-        val peerAddress: String? = null
+        val peerAddress: String? = null,
+        val custodyPackets: List<CustodyPacket> = emptyList()
     ) {
         /**
          * Returns the index of the first packet that was not fully acknowledged.
@@ -378,9 +380,8 @@ class BleTransportManager(private val context: Context) {
                     connectedDevices.remove(address)
                     negotiatedMtu.remove(address)
                     deviceRssi.remove(address)
-                    // Anything half-written is requeued rather than lost: these
-                    // packets were removed from the store's outbound queue when
-                    // the connection began.
+                    // Cancel any in-flight transfer for this peer and restore
+                    // uncompleted custody snapshots with their original metadata.
                     requeueUnsent(address)
                     synchronized(reassemblyLock) { reassembler.forgetDevice(address) }
                     closeQuietly(gatt)
@@ -445,7 +446,8 @@ class BleTransportManager(private val context: Context) {
                 return
             }
 
-            val packets = StoreAndForwardManager.getInstance(context).getOutboundPacketsForPeer(address)
+            val custodySnapshot = StoreAndForwardManager.getInstance(context).getOutboundCustodyForPeer(address)
+            val packets = custodySnapshot.map { it.bytes }
             if (packets.isEmpty()) {
                 disconnectQuietly(gatt)
                 return
@@ -476,7 +478,8 @@ class BleTransportManager(private val context: Context) {
                 submittedIndex = -1,
                 acknowledgedIndex = -1,
                 characteristic = characteristic,
-                peerAddress = address
+                peerAddress = address,
+                custodyPackets = custodySnapshot
             )
             writeStates[address] = state
             sendNextFrame(gatt, state)
@@ -556,8 +559,13 @@ class BleTransportManager(private val context: Context) {
         cancelTimeout(state)
         val firstUncompleted = state.firstUncompletedPacketIndex()
         val store = StoreAndForwardManager.getInstance(context)
+        val hasMetadata = state.custodyPackets.size == state.packets.size
         for (i in firstUncompleted until state.packets.size) {
-            store.queueRawPacket(state.packets[i])
+            if (hasMetadata) {
+                store.requeueCustodySnapshot(state.custodyPackets[i])
+            } else {
+                store.queueRawPacket(state.packets[i])
+            }
         }
     }
 

@@ -6,6 +6,9 @@ import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -15,7 +18,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.meshline.app.bridge.MeshCoreBridge
 import org.meshline.app.db.CustodyPacket
+import org.meshline.app.db.MessageStatus
 import org.meshline.app.db.StoreAndForwardManager
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -65,8 +70,17 @@ class BleFanOutCustodyTest {
         )
     }
 
-    private fun dummyPacket(id: Byte, size: Int = 80): ByteArray {
-        return ByteArray(size) { if (it == 0) id else ((it + id) % 250).toByte() }
+    private fun dummyPacket(id: Int, size: Int = 80): ByteArray {
+        val bytes = ByteArray(size) { ((it + id) % 250).toByte() }
+        if (size >= 4) {
+            bytes[0] = ((id ushr 24) and 0xFF).toByte()
+            bytes[1] = ((id ushr 16) and 0xFF).toByte()
+            bytes[2] = ((id ushr 8) and 0xFF).toByte()
+            bytes[3] = (id and 0xFF).toByte()
+        } else if (size >= 1) {
+            bytes[0] = (id and 0xFF).toByte()
+        }
+        return bytes
     }
 
     private fun createGatt(manager: BleTransportManager, address: String): BluetoothGatt {
@@ -207,11 +221,10 @@ class BleFanOutCustodyTest {
     }
 
     @Test
-    fun `full A-B-C-D multi-hop scenario from REVIEW H1 delivers across the chain`() {
-        // Topology from REVIEW H1:
-        // A has neighbors B and C. C is the only route to D.
-        // Linear chain: B <-> A <-> C <-> D
-        // A originates packet; B connects first; C connects subsequently and routes to D.
+    fun `multi-hop custody handoff excludes supplier and forwards to next hop`() {
+        // NOTE: exercises StoreAndForwardManager custody filtering across the handoff
+        // sequence (A -> B, A -> C, then C -> D with A recorded as supplier).
+        // The B-then-C GATT transport path is covered by the first test.
 
         val packet = dummyPacket(9, 150)
         store.queueRawPacket(packet)
@@ -325,10 +338,246 @@ class BleFanOutCustodyTest {
     @Test
     fun `custody store is bounded by MAX_CUSTODY_PACKETS`() {
         val limit = StoreAndForwardManager.MAX_CUSTODY_PACKETS
-        for (i in 0 until limit + 20) {
-            store.queueRawPacket(dummyPacket(i.toByte(), 30))
+        val overflow = 20
+        val packets = (0 until limit + overflow).map { dummyPacket(it, 30) }
+        for (p in packets) {
+            store.queueRawPacket(p)
         }
 
-        assertTrue("Custody must not exceed MAX_CUSTODY_PACKETS", store.pendingOutboundCount() <= limit)
+        assertEquals("Transit custody must equal MAX_CUSTODY_PACKETS after eviction", limit, store.pendingOutboundCount())
+        for (i in 0 until overflow) {
+            assertNull("Oldest transit packet $i should be evicted", store.getCustodyPacket(packets[i]))
+        }
+        for (i in overflow until limit + overflow) {
+            assertNotNull("Newer transit packet $i should remain in custody", store.getCustodyPacket(packets[i]))
+        }
+    }
+
+    @Test
+    fun `originated SOS does not expire after transit TTL and stays QUEUED`() {
+        val sosPacket = dummyPacket(9001, 64)
+        store.createSosPacketInvoker = { _, _, _, _ ->
+            MeshCoreBridge.CreatedPacket(bytes = sosPacket, msgIdHex = "00000000000000000000000000009001")
+        }
+
+        assertTrue(store.sendSos("Need water"))
+        assertEquals(1, store.pendingOutboundCount())
+
+        val farFuture = System.currentTimeMillis() + (StoreAndForwardManager.DEFAULT_CUSTODY_TTL_MILLIS * 10)
+        store.pruneExpiredCustody(nowMillis = farFuture)
+
+        assertNotNull("Originated SOS must not expire after transit TTL", store.getCustodyPacket(sosPacket))
+        assertEquals(1, store.getOutboundPacketsForPeer(peerB).size)
+        val msg = store.messagesFlow.value.single()
+        assertEquals(MessageStatus.QUEUED, msg.status)
+    }
+
+    @Test
+    fun `transit packets never evict originated SOS and evict oldest transit first`() {
+        val sosPacket = dummyPacket(9002, 64)
+        store.createSosPacketInvoker = { _, _, _, _ ->
+            MeshCoreBridge.CreatedPacket(bytes = sosPacket, msgIdHex = "00000000000000000000000000009002")
+        }
+        assertTrue(store.sendSos("Trapped on roof"))
+
+        val limit = StoreAndForwardManager.MAX_CUSTODY_PACKETS
+        val overflow = 50
+        val transitPackets = (1..limit + overflow).map { dummyPacket(it, 32) }
+        for (p in transitPackets) {
+            store.addCustodyPacket(p, sourceAddress = peerB, originated = false)
+        }
+
+        assertNotNull("Originated SOS must survive transit flood", store.getCustodyPacket(sosPacket))
+        assertEquals(MessageStatus.QUEUED, store.messagesFlow.value.single().status)
+        assertEquals(
+            "Custody should hold 1 originated + MAX_CUSTODY_PACKETS transit packets",
+            limit + 1,
+            store.pendingOutboundCount()
+        )
+        for (i in 0 until overflow) {
+            assertNull("Oldest transit packet $i must be evicted first", store.getCustodyPacket(transitPackets[i]))
+        }
+        for (i in overflow until limit + overflow) {
+            assertNotNull("Newer transit packet $i must remain", store.getCustodyPacket(transitPackets[i]))
+        }
+    }
+
+    @Test
+    fun `expired originated packet marks queued message as FAILED`() {
+        val sosPacket = dummyPacket(9003, 64)
+        store.createSosPacketInvoker = { _, _, _, _ ->
+            MeshCoreBridge.CreatedPacket(bytes = sosPacket, msgIdHex = "00000000000000000000000000009003")
+        }
+        assertTrue(store.sendSos("Test expiry"))
+
+        val msg = store.messagesFlow.value.single()
+        assertEquals(MessageStatus.QUEUED, msg.status)
+
+        // Replace custody entry with a short finite TTL linked to the same localMsgId
+        store.clearCustody()
+        store.addCustodyPacket(
+            packet = sosPacket,
+            sourceAddress = null,
+            originated = true,
+            ttlMillis = 100L,
+            localMsgId = msg.msgId
+        )
+
+        store.pruneExpiredCustody(nowMillis = System.currentTimeMillis() + 500L)
+
+        assertNull("Expired originated packet should be pruned", store.getCustodyPacket(sosPacket))
+        assertEquals(
+            "Dropped originated message must become FAILED rather than staying QUEUED",
+            MessageStatus.FAILED,
+            store.messagesFlow.value.single().status
+        )
+    }
+
+    @Test
+    fun `evicted originated packet marks queued message as FAILED`() {
+        val limit = StoreAndForwardManager.MAX_ORIGINATED_CUSTODY_PACKETS
+        val overflow = 5
+        val packets = (0 until limit + overflow).map { dummyPacket(10_000 + it, 48) }
+        var idx = 0
+        store.createSosPacketInvoker = { _, _, _, _ ->
+            val i = idx++
+            MeshCoreBridge.CreatedPacket(
+                bytes = packets[i],
+                msgIdHex = "%032x".format(10_000 + i)
+            )
+        }
+
+        for (i in 0 until limit + overflow) {
+            assertTrue(store.sendSos("SOS $i"))
+        }
+
+        assertEquals(limit, store.pendingOutboundCount())
+        val messages = store.messagesFlow.value.associateBy { it.payloadText }
+        for (i in 0 until overflow) {
+            assertNull("Oldest originated packet $i should be evicted", store.getCustodyPacket(packets[i]))
+            assertEquals(
+                "Evicted originated SOS $i must move to FAILED",
+                MessageStatus.FAILED,
+                messages["SOS $i"]?.status
+            )
+        }
+        for (i in overflow until limit + overflow) {
+            assertNotNull("Retained originated packet $i must remain", store.getCustodyPacket(packets[i]))
+            assertEquals(
+                "Retained originated SOS $i must stay QUEUED",
+                MessageStatus.QUEUED,
+                messages["SOS $i"]?.status
+            )
+        }
+    }
+
+    @Test
+    fun `already sent message is not downgraded to FAILED when custody expires`() {
+        val sosPacket = dummyPacket(9004, 64)
+        store.createSosPacketInvoker = { _, _, _, _ ->
+            MeshCoreBridge.CreatedPacket(bytes = sosPacket, msgIdHex = "00000000000000000000000000009004")
+        }
+        assertTrue(store.sendSos("Delivered once"))
+
+        val msg = store.messagesFlow.value.single()
+        store.clearCustody()
+        store.addCustodyPacket(
+            packet = sosPacket,
+            sourceAddress = null,
+            originated = true,
+            ttlMillis = 100L,
+            localMsgId = msg.msgId
+        )
+        store.markPacketDeliveredToPeer(sosPacket, peerB)
+        assertEquals(MessageStatus.SENT, store.messagesFlow.value.single().status)
+
+        store.pruneExpiredCustody(nowMillis = System.currentTimeMillis() + 500L)
+        assertEquals(
+            "Message already marked SENT must not be overwritten as FAILED",
+            MessageStatus.SENT,
+            store.messagesFlow.value.single().status
+        )
+    }
+
+    @Test
+    fun `requeueUnsent preserves sourceAddress and does not resurrect expired packet`() {
+        val manager = BleTransportManager(context)
+        manager.disconnectInvoker = { }
+        manager.writeCharacteristicInvoker = { _, _, _ -> true }
+
+        val livePacket = dummyPacket(9100, 60)
+        val liveSnapshot = store.addCustodyPacket(
+            packet = livePacket,
+            sourceAddress = peerB,
+            originated = false,
+            ttlMillis = 60_000L
+        )
+        // Simulate eviction during transfer
+        store.clearCustody()
+
+        val liveState = BleTransportManager.WriteQueueState(
+            packets = listOf(livePacket),
+            frames = listOf(BleTransportManager.Frame(0, livePacket)),
+            submittedIndex = 0,
+            acknowledgedIndex = -1,
+            characteristic = characteristic,
+            peerAddress = peerC,
+            custodyPackets = listOf(liveSnapshot)
+        )
+        manager.requeueUnsent(liveState)
+
+        val restored = store.getCustodyPacket(livePacket)
+        assertNotNull("Non-expired evicted packet should be restored", restored)
+        assertEquals("sourceAddress must be preserved on requeue", peerB, restored!!.sourceAddress)
+        assertEquals("expiryMillis must not be refreshed on requeue", liveSnapshot.expiryMillis, restored.expiryMillis)
+        assertFalse("Supplier B must still be suppressed after requeue", store.hasPendingOutboundForPeer(peerB))
+
+        // Expired snapshot must not be resurrected
+        val expiredPacket = dummyPacket(9101, 60)
+        val now = System.currentTimeMillis()
+        val expiredSnapshot = CustodyPacket(
+            packetId = org.meshline.app.db.packetHash(expiredPacket),
+            bytes = expiredPacket,
+            sourceAddress = peerB,
+            createdAtMillis = now - 5000L,
+            originated = false,
+            expiryMillis = now - 1000L
+        )
+        val expiredState = BleTransportManager.WriteQueueState(
+            packets = listOf(expiredPacket),
+            frames = listOf(BleTransportManager.Frame(0, expiredPacket)),
+            submittedIndex = 0,
+            acknowledgedIndex = -1,
+            characteristic = characteristic,
+            peerAddress = peerC,
+            custodyPackets = listOf(expiredSnapshot)
+        )
+        manager.requeueUnsent(expiredState)
+        assertNull("Expired packet must not be resurrected by requeueUnsent", store.getCustodyPacket(expiredPacket))
+    }
+
+    @Test
+    fun `concurrent addCustodyPacket does not duplicate entries or exceed cap`() {
+        val threads = 8
+        val packet = dummyPacket(9200, 48)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(threads)
+        val pool = Executors.newFixedThreadPool(threads)
+        try {
+            repeat(threads) {
+                pool.submit {
+                    start.await()
+                    store.addCustodyPacket(packet, sourceAddress = peerB)
+                    done.countDown()
+                }
+            }
+            start.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+        } finally {
+            pool.shutdownNow()
+        }
+
+        assertEquals(1, store.pendingOutboundCount())
+        assertEquals("Duplicate packet must only appear once for peer C", 1, store.getOutboundPacketsForPeer(peerC).size)
     }
 }
