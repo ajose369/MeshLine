@@ -27,3 +27,7 @@ Newest entry at the bottom. Only Claude writes here. Gemini reads the latest ent
 ## 2026-11-01 — Claude
 - **Worked on:** B-RFC-001 (`hops_on_arrival`, `is_duplicate` in the `processIncoming` JSON)
 - **For the other lane (B-109):** the fields match what `StoreAndForwardManager` already reads, with no change needed. `hops_on_arrival` is absent, never null, when the wire TTL is above `DEFAULT_TTL`. It is unsigned, so don't show direct/hops as verified. Set B-RFC-001 to `done` once this merges.
+
+## 2026-12-26 — Claude
+- **Worked on:** B-RFC-002 (per-member `invites` in the group rekey JSON). Closed A-RFC-001 (#25) and A-RFC-002 (#24).
+- **For the other lane:** `addToGroup`, `resendGroupUpdates`, `removeAndRotate`/`removeFromGroup` and `rekeyGroup` now also return `invites: [{member_id, epoch, packet_hex}]`, the same packets as `invite_packets_hex` in the same order. On a `group_epoch_ack` with the same `group_id` and `member_id` and `epoch >= invite.epoch`, drop that member's queued invite and keep the others. A packet the core could not serialise is in neither list; its member is in `unreachable`. Set B-RFC-002 to `done` once this merges. Still open from the #24 review: clear the invite pool on "nothing queued", not `pendingCount == 0` (`NotSent` members keep acked invites queued forever); per-member eviction makes that easy.
