@@ -107,6 +107,18 @@ def parse_prs(raw: list) -> list[PR]:
     return prs
 
 
+def parse_closed(raw: list) -> list[dict]:
+    """Closed PRs (merged or not), reduced to what `decide()` needs: their head branch and its
+    commit when the PR closed, and whether it merged."""
+    return [{"number": p["number"], "title": p.get("title") or "", "head": p["headRefName"],
+             "oid": p.get("headRefOid") or "", "merged": bool(p.get("mergedAt"))} for p in raw]
+
+
+def mentions(task_id: str, *texts: str) -> bool:
+    """Whether a PR title or branch names this task id (B-RFC-001 is not B-RFC-0012)."""
+    return any(re.search(rf"\b{re.escape(task_id)}\b", t, re.I) for t in texts)
+
+
 def load_main_tasks(clone: Path) -> dict[str, dict]:
     """Task files as they are on origin/main, parsed with board.py's front-matter parser."""
     names = [n for n in git(clone, "ls-tree", "-r", "--name-only", "origin/main", "tasks/").splitlines()
@@ -154,8 +166,16 @@ def collect(lane: str) -> dict:
             times[sha] = datetime.fromtimestamp(int(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     for p in raw:
         p["lastCommitAt"] = times.get(p.get("headRefOid", ""), "")
-    branches = [b.strip() for b in git(clone, "branch", "-r", "--format=%(refname:short)").splitlines()]
-    return {"prs": parse_prs(raw), "tasks": load_main_tasks(clone), "branches": branches}
+    # Closed PRs tell an answered RFC and a superseded branch apart from work still to do.
+    closed = gh_json(clone, "pr", "list", "--state", "closed", "--limit", "50", "--json",
+                     "number,title,headRefName,headRefOid,mergedAt") or []
+    tips = {}
+    for line in git(clone, "branch", "-r", "--format=%(refname:short) %(objectname)").splitlines():
+        name, _, sha = line.strip().partition(" ")
+        if name:
+            tips[name] = sha
+    return {"prs": parse_prs(raw), "tasks": load_main_tasks(clone), "branches": list(tips),
+            "closed": parse_closed(closed), "tips": tips}
 
 
 # --------------------------------------------------------------------------------------------
@@ -199,15 +219,29 @@ def decide(state: dict, lane: str, work_ahead: bool = True) -> dict:
             return act("REVIEW", f"{other}'s PR #{p.number} ({p.title}) needs your review",
                        pr=p.number, branch=p.head, contract=p.contract)
 
-    rfcs = [t for t in tasks.values() if "RFC" in t["id"] and t.get("to") == lane and t.get("status") == "todo"]
+    closed: list[dict] = state.get("closed", [])
+
+    def answered(rfc_id: str) -> bool:
+        # Only the requester may set its RFC to done, so an RFC stays `todo` while this lane's
+        # answer is in review and after it merges. Re-dispatching it then is a run with nothing to do.
+        return (any(p.lane == lane and mentions(rfc_id, p.title, p.head) for p in prs)
+                or any(c["merged"] and pr_lane(c["head"])[0] == lane and mentions(rfc_id, c["title"], c["head"])
+                       for c in closed))
+
+    rfcs = [t for t in tasks.values() if "RFC" in t["id"] and t.get("to") == lane and t.get("status") == "todo"
+            and not answered(t["id"])]
     if rfcs:
         t = sorted(rfcs, key=lambda t: t["id"])[0]
         return act("RFC", f"RFC {t['id']} from {other} is addressed to you: {t['title']}", task=t["id"])
 
     open_heads = {p.head for p in prs}
+    # A branch still at the commit its PR closed with was finished or abandoned, not left unfinished.
+    closed_tips = {(c["head"], c["oid"]) for c in closed}
+    tips: dict = state.get("tips", {})
     prefix = f"origin/{me}/"
     for b in state["branches"]:
-        if b.startswith(prefix) and b[len("origin/"):] not in open_heads:
+        name = b[len("origin/"):]
+        if b.startswith(prefix) and name not in open_heads and (name, tips.get(b)) not in closed_tips:
             m = re.match(rf"origin/{me}/([AB]-\d{{3}})", b)
             return act("CONTINUE_BRANCH", f"Your branch {b[len('origin/'):]} has unfinished work and no PR",
                        branch=b[len("origin/"):], task=m.group(1) if m else None)
