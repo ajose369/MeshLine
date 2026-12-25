@@ -13,6 +13,21 @@
     <string name="relay_notification_needs_permission">Waiting for nearby device permissions.</string>
     <string name="relay_notification_no_transport">No radio available for the mesh.</string>
 
+    <!-- Structured SOS detail dialog (B-110 / REVIEW H14) -->
+    <string name="sos_detail_eyebrow_sent">SOS sent</string>
+    <string name="sos_detail_eyebrow_received">SOS alert</string>
+    <string name="sos_detail_sender">From</string>
+    <string name="sos_detail_you">You</string>
+    <string name="sos_detail_location">Location</string>
+    <string name="sos_detail_accuracy">Uncertainty</string>
+    <string name="sos_detail_age">Age</string>
+    <string name="sos_detail_hops">Path</string>
+    <string name="sos_detail_copy_coords">Copy coordinates</string>
+    <string name="sos_detail_copied">Coordinates copied</string>
+    <string name="sos_detail_close">Close</string>
+    <string name="sos_bubble_tap_details">Tap for location &amp; details</string>
+    <string name="sos_bubble_no_location">No location attached · tap for details</string>
+
     <plurals name="relay_notification_peers">
         <item quantity="zero">No devices in range. Still listening.</item>
         <item quantity="one">Relaying with %d device in range.</item>

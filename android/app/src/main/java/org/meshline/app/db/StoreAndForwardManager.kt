@@ -163,6 +163,7 @@ internal fun packetHash(bytes: ByteArray): String {
 class StoreAndForwardManager private constructor(private val context: Context) {
 
     private val messageStore = ConcurrentHashMap<String, MessageEntity>()
+    private val sosStore = ConcurrentHashMap<String, SosAlertEntity>()
     private val pinStore = ConcurrentHashMap<String, ResourcePinEntity>()
     private val peerStore = ConcurrentHashMap<String, PeerNodeEntity>()
     private val groupStore = ConcurrentHashMap<String, GroupEntity>()
@@ -178,6 +179,9 @@ class StoreAndForwardManager private constructor(private val context: Context) {
 
     private val _messagesFlow = MutableStateFlow<List<MessageEntity>>(emptyList())
     val messagesFlow: StateFlow<List<MessageEntity>> = _messagesFlow.asStateFlow()
+
+    private val _sosAlertsFlow = MutableStateFlow<List<SosAlertEntity>>(emptyList())
+    val sosAlertsFlow: StateFlow<List<SosAlertEntity>> = _sosAlertsFlow.asStateFlow()
 
     private val _pinsFlow = MutableStateFlow<List<ResourcePinEntity>>(emptyList())
     val pinsFlow: StateFlow<List<ResourcePinEntity>> = _pinsFlow.asStateFlow()
@@ -352,6 +356,22 @@ class StoreAndForwardManager private constructor(private val context: Context) {
             return false
         }
         recordLocalMessage(created.msgIdHex, text, "PublicSos", MessageStatus.QUEUED)
+        val hasFix = latitude != null && longitude != null && latitude.isFinite() && longitude.isFinite()
+        val now = System.currentTimeMillis()
+        upsertSosAlert(
+            SosAlertEntity(
+                msgId = created.msgIdHex,
+                senderId = MessageEntity.LOCAL_SENDER,
+                text = text,
+                timestampMillis = now,
+                receivedAtMillis = now,
+                latitude = if (hasFix) latitude else null,
+                longitude = if (hasFix) longitude else null,
+                accuracyMeters = if (hasFix) accuracyMeters?.toInt()?.takeIf { it > 0 } else null,
+                ttl = 8,
+                hopsOnArrival = 0
+            )
+        )
         addCustodyPacket(
             packet = created.bytes,
             sourceAddress = null,
@@ -1245,6 +1265,31 @@ class StoreAndForwardManager private constructor(private val context: Context) {
                             encrypted = false
                         )
                     )
+                    // Store structured SOS location, uncertainty, and age (REVIEW H14 / B-110).
+                    // Missing values stay null — never invent (0, 0). accuracy_meters is
+                    // parsed fail-closed until B-RFC-003 adds it to ReceiveResultJson.
+                    val rawLat = obj.optFiniteDoubleOrNull("latitude")
+                    val rawLon = obj.optFiniteDoubleOrNull("longitude")
+                    val hasFix = rawLat != null && rawLon != null
+                    val rawAccuracy = if (hasFix && obj.has("accuracy_meters") && !obj.isNull("accuracy_meters")) {
+                        obj.optInt("accuracy_meters", -1).takeIf { it > 0 }
+                    } else {
+                        null
+                    }
+                    recordIncomingSosAlert(
+                        SosAlertEntity(
+                            msgId = msgId,
+                            senderId = senderId,
+                            text = text,
+                            timestampMillis = timestampMillis,
+                            receivedAtMillis = System.currentTimeMillis(),
+                            latitude = if (hasFix) rawLat else null,
+                            longitude = if (hasFix) rawLon else null,
+                            accuracyMeters = rawAccuracy,
+                            ttl = ttl,
+                            hopsOnArrival = hopsOnArrival
+                        )
+                    )
                 }
 
                 "Chat" -> if (addressedToUs) {
@@ -1545,6 +1590,22 @@ class StoreAndForwardManager private constructor(private val context: Context) {
 
     fun getMessage(msgId: String): MessageEntity? = messageStore[msgId]
 
+    private fun upsertSosAlert(alert: SosAlertEntity) {
+        sosStore[alert.msgId] = alert
+        publishSosAlerts()
+    }
+
+    private fun recordIncomingSosAlert(alert: SosAlertEntity) {
+        val existing = sosStore[alert.msgId]
+        if (existing != null) return
+        sosStore[alert.msgId] = alert
+        publishSosAlerts()
+    }
+
+    private fun publishSosAlerts() {
+        _sosAlertsFlow.value = sosStore.values.sortedByDescending { it.timestampMillis }
+    }
+
     private fun publishMessages() {
         _messagesFlow.value = messageStore.values.sortedBy { it.timestampMillis }
     }
@@ -1613,6 +1674,7 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         MeshCoreBridge.wipeSecureState()
 
         messageStore.clear()
+        sosStore.clear()
         groupStore.clear()
         groupEpochStatusStore.clear()
         groupInviteGenerations.clear()
@@ -1625,6 +1687,7 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         SecureStateStore.wipe(context)
 
         publishMessages()
+        publishSosAlerts()
         publishPeers()
         _groupsFlow.value = emptyList()
         _groupEpochStatusesFlow.value = emptyMap()
@@ -1647,6 +1710,12 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     private fun JSONObject.optStringOrNull(key: String): String? {
         if (!has(key) || isNull(key)) return null
         return optString(key).takeIf { it.isNotEmpty() }
+    }
+
+    private fun JSONObject.optFiniteDoubleOrNull(key: String): Double? {
+        if (!has(key) || isNull(key)) return null
+        val value = optDouble(key, Double.NaN)
+        return if (value.isFinite()) value else null
     }
 
     private fun String.hexToBytes(): ByteArray =
