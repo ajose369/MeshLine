@@ -28,18 +28,21 @@
     <string name="group_action_resend_updates">Resend pending key updates</string>
     <string name="group_remove_failed">Could not remove that member.</string>
     <string name="group_remove_queued">Removed. Key updates queued for %1$d remaining member(s); waiting for confirmation.</string>
-    <string name="group_remove_queued_partial">Removed and key rotated. %1$d key update(s) queued; %2$d member(s) have no encrypted link yet and cannot receive the new key.</string>
+    <string name="group_remove_queued_partial">Removed and key rotated. %1$d key update(s) queued; %2$d member(s) could not be reached (no encrypted link or storage unavailable).</string>
     <string name="group_resend_failed">Could not rebuild pending key updates.</string>
     <string name="group_resend_queued">%1$d key update(s) queued; waiting for confirmation.</string>
-    <string name="group_resend_queued_partial">%1$d key update(s) queued; %2$d member(s) have no encrypted link yet.</string>
+    <string name="group_resend_queued_partial">%1$d key update(s) queued; %2$d member(s) could not be reached (no encrypted link or storage unavailable).</string>
     <string name="group_add_failed">Could not add %1$s. Check that you have an encrypted link, are the group admin, and device storage is available.</string>
     <string name="group_add_queued">Added %1$s. Key updates queued for %2$d member(s); waiting for confirmation.</string>
-    <string name="group_add_queued_partial">Added %1$s. %2$d key update(s) queued; %3$d member(s) have no encrypted link yet and cannot read new messages until they get the new key.</string>
+    <string name="group_add_queued_partial">Added %1$s. %2$d key update(s) queued; %3$d member(s) could not be reached (no encrypted link or storage unavailable) and cannot read new messages until they get the new key.</string>
     <string name="group_rekey_failed">Could not rotate the group key.</string>
     <string name="group_rekey_queued">%1$d key update(s) queued; waiting for confirmation.</string>
-    <string name="group_rekey_queued_partial">%1$d key update(s) queued; %2$d member(s) have no encrypted link yet and cannot get the new key.</string>
+    <string name="group_rekey_queued_partial">%1$d key update(s) queued; %2$d member(s) could not be reached (no encrypted link or storage unavailable) and cannot get the new key.</string>
     <string name="group_rekey_warning">Rotates the key for all current members, including any seized phone. If a member\'s phone may have been taken, tap Remove &amp; rotate next to that member instead.</string>
     <string name="group_chat_waiting_members">Waiting for %1$d member(s) to confirm key v%2$d</string>
+
+    <!-- Chat errors -->
+    <string name="chat_send_failed">Message not sent: the encrypted link is not ready or device storage could not be saved.</string>
 
     <!-- Location freshness -->
     <string name="location_fix_expired_searching">Fix expired — searching…</string>
