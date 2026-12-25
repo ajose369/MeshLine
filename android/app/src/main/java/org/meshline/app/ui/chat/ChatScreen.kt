@@ -26,14 +26,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import org.meshline.app.R
 import org.meshline.app.bridge.MeshCoreBridge
 import org.meshline.app.db.GroupEntity
+import org.meshline.app.db.GroupEpochStatus
 import org.meshline.app.db.MessageEntity
 import org.meshline.app.db.MessageStatus
 import org.meshline.app.db.PeerNodeEntity
@@ -66,6 +69,7 @@ fun ChatScreen() {
     val messages by store.messagesFlow.collectAsState()
     val peers by store.peersFlow.collectAsState()
     val groups by store.groupsFlow.collectAsState()
+    val epochStatuses by store.groupEpochStatusesFlow.collectAsState()
 
     var conversation by remember { mutableStateOf<Conversation>(Conversation.Public) }
     var inputText by remember { mutableStateOf("") }
@@ -117,7 +121,9 @@ fun ChatScreen() {
             .fillMaxSize()
             .padding(horizontal = 18.dp)
     ) {
-        ConversationHeader(conversation)
+        val selectedEpochStatus = (conversation as? Conversation.Private)
+            ?.group?.groupId?.let { epochStatuses[it] }
+        ConversationHeader(conversation, selectedEpochStatus)
 
         Spacer(Modifier.height(14.dp))
 
@@ -342,7 +348,10 @@ private fun conversationAccent(conversation: Conversation): Color = when (conver
 }
 
 @Composable
-private fun ConversationHeader(conversation: Conversation) {
+private fun ConversationHeader(
+    conversation: Conversation,
+    epochStatus: GroupEpochStatus? = null
+) {
     val (title, subtitle, accent) = when (conversation) {
         Conversation.Public -> Triple(
             "Public channel",
@@ -368,11 +377,26 @@ private fun ConversationHeader(conversation: Conversation) {
             )
         }
 
-        is Conversation.Private -> Triple(
-            conversation.group.name,
-            "Private group • encrypted to ${conversation.group.memberCount} members",
-            EmergencyGreen
-        )
+        is Conversation.Private -> {
+            val pending = epochStatus?.pendingCount ?: 0
+            if (pending > 0 && epochStatus != null) {
+                Triple(
+                    conversation.group.name,
+                    stringResource(
+                        R.string.group_chat_waiting_members,
+                        pending,
+                        epochStatus.epoch
+                    ),
+                    SafetyAmber
+                )
+            } else {
+                Triple(
+                    conversation.group.name,
+                    "Private group • encrypted to ${conversation.group.memberCount} members",
+                    EmergencyGreen
+                )
+            }
+        }
     }
 
     ScreenHeader(

@@ -9,12 +9,18 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import org.meshline.app.R
 import org.meshline.app.db.GroupEntity
+import org.meshline.app.db.MemberEpochState
 import org.meshline.app.db.PeerNodeEntity
 import org.meshline.app.db.StoreAndForwardManager
 import org.meshline.app.ui.components.GlassCard
@@ -210,8 +216,26 @@ fun ManageGroupDialog(
     onDismiss: () -> Unit,
     onNotice: (String) -> Unit
 ) {
+    val context = LocalContext.current
+    val epochStatuses by store.groupEpochStatusesFlow.collectAsState()
+    val epochStatus = epochStatuses[group.groupId]
     val invitable = remember(peers, group) {
         peers.filter { it.hasSecureSession && it.nodeId !in group.members }
+    }
+
+    LaunchedEffect(group.groupId, group.isAdmin) {
+        if (group.isAdmin) {
+            store.syncGroupEpochStatus(group.groupId)
+        }
+    }
+
+    LaunchedEffect(group.groupId, group.isAdmin, epochStatus?.hasQueued) {
+        if (group.isAdmin && epochStatus?.hasQueued == true) {
+            while (true) {
+                delay(StoreAndForwardManager.GROUP_UPDATE_RETRY_INTERVAL_MILLIS)
+                store.resendQueuedGroupUpdatesIfDue(group.groupId)
+            }
+        }
     }
 
     AlertDialog(
@@ -231,7 +255,7 @@ fun ManageGroupDialog(
             }
         },
         text = {
-            Column(modifier = Modifier.heightIn(max = 360.dp)) {
+            Column(modifier = Modifier.heightIn(max = 380.dp)) {
                 if (!group.isAdmin) {
                     Text(
                         "Only the person who created this group can add or remove members.",
@@ -246,34 +270,49 @@ fun ManageGroupDialog(
                 Spacer(Modifier.height(6.dp))
 
                 LazyColumn(
-                    modifier = Modifier.heightIn(max = 120.dp),
+                    modifier = Modifier.heightIn(max = 130.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     items(group.members, key = { it }) { member ->
+                        val memberEpoch = epochStatus?.statusFor(member)
+                        val (trailingText, trailingColor) = when {
+                            member == group.adminId -> "admin" to TextMuted
+                            !group.isAdmin -> null to TextMuted
+                            memberEpoch == null ->
+                                stringResource(R.string.group_epoch_status_unknown) to TextMuted
+                            memberEpoch.state == MemberEpochState.ACKNOWLEDGED ->
+                                stringResource(R.string.group_epoch_acknowledged, epochStatus.epoch) to EmergencyGreen
+                            memberEpoch.state == MemberEpochState.QUEUED ->
+                                stringResource(R.string.group_epoch_queued) to SafetyAmber
+                            else ->
+                                stringResource(R.string.group_epoch_not_sent) to SignalRed
+                        }
                         MemberRow(
                             label = member.take(12),
-                            trailing = when {
-                                member == group.adminId -> "admin"
-                                else -> null
-                            },
+                            trailing = trailingText,
+                            trailingColor = trailingColor,
                             actionLabel = if (group.isAdmin && member != group.adminId) {
-                                "Remove"
+                                stringResource(R.string.group_action_remove_rotate)
                             } else {
                                 null
                             },
                             onAction = {
-                                val report = store.removeFromGroup(group.groupId, member)
+                                val report = store.removeAndRotate(group.groupId, member)
                                 onNotice(
                                     when {
-                                        report == null -> "Could not remove that member."
+                                        report == null ->
+                                            context.getString(R.string.group_remove_failed)
                                         report.isComplete ->
-                                            "Removed. The group key was rotated and every " +
-                                                "remaining member has the new one."
+                                            context.getString(
+                                                R.string.group_remove_queued,
+                                                report.invitesSent
+                                            )
                                         else ->
-                                            "Removed and the key was rotated, but " +
-                                                "${report.unreachable.size} member(s) were out " +
-                                                "of range and still need the new key. Rekey " +
-                                                "again when they are back."
+                                            context.getString(
+                                                R.string.group_remove_queued_partial,
+                                                report.invitesSent,
+                                                report.unreachable.size
+                                            )
                                     }
                                 )
                             }
@@ -282,7 +321,40 @@ fun ManageGroupDialog(
                 }
 
                 if (group.isAdmin) {
-                    Spacer(Modifier.height(12.dp))
+                    if (epochStatus != null && epochStatus.pendingCount > 0) {
+                        Spacer(Modifier.height(6.dp))
+                        TextButton(
+                            onClick = {
+                                val report = store.resendGroupUpdates(group.groupId)
+                                onNotice(
+                                    when {
+                                        report == null ->
+                                            context.getString(R.string.group_resend_failed)
+                                        report.isComplete ->
+                                            context.getString(
+                                                R.string.group_resend_queued,
+                                                report.invitesSent
+                                            )
+                                        else ->
+                                            context.getString(
+                                                R.string.group_resend_queued_partial,
+                                                report.invitesSent,
+                                                report.unreachable.size
+                                            )
+                                    }
+                                )
+                            }
+                        ) {
+                            Text(
+                                stringResource(R.string.group_action_resend_updates),
+                                color = NeonCyan,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
                     Text(
                         "Add a member",
                         fontSize = 11.sp,
@@ -301,20 +373,37 @@ fun ManageGroupDialog(
                         )
                     } else {
                         LazyColumn(
-                            modifier = Modifier.heightIn(max = 110.dp),
+                            modifier = Modifier.heightIn(max = 100.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             items(invitable, key = { it.nodeId }) { peer ->
                                 MemberRow(
                                     label = peer.displayName,
                                     trailing = if (peer.isVerified) "verified" else "unverified",
+                                    trailingColor = if (peer.isVerified) EmergencyGreen else TextMuted,
                                     actionLabel = "Add",
                                     onAction = {
+                                        val report = store.addToGroup(group.groupId, peer.nodeId)
                                         onNotice(
-                                            if (store.inviteToGroup(group.groupId, peer.nodeId)) {
-                                                "Invite sent to ${peer.displayName}."
-                                            } else {
-                                                "Could not invite ${peer.displayName}."
+                                            when {
+                                                report == null ->
+                                                    context.getString(
+                                                        R.string.group_add_failed,
+                                                        peer.displayName
+                                                    )
+                                                report.isComplete ->
+                                                    context.getString(
+                                                        R.string.group_add_queued,
+                                                        peer.displayName,
+                                                        report.invitesSent
+                                                    )
+                                                else ->
+                                                    context.getString(
+                                                        R.string.group_add_queued_partial,
+                                                        peer.displayName,
+                                                        report.invitesSent,
+                                                        report.unreachable.size
+                                                    )
                                             }
                                         )
                                     }
@@ -323,19 +412,25 @@ fun ManageGroupDialog(
                         }
                     }
 
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(10.dp))
                     TextButton(
                         onClick = {
                             val report = store.rekeyGroup(group.groupId)
                             onNotice(
                                 when {
-                                    report == null -> "Could not rotate the group key."
+                                    report == null ->
+                                        context.getString(R.string.group_rekey_failed)
                                     report.isComplete ->
-                                        "New group key sent to every member."
+                                        context.getString(
+                                            R.string.group_rekey_queued,
+                                            report.invitesSent
+                                        )
                                     else ->
-                                        "New key sent, but ${report.unreachable.size} " +
-                                            "member(s) were out of range and cannot read the " +
-                                            "group until they get it."
+                                        context.getString(
+                                            R.string.group_rekey_queued_partial,
+                                            report.invitesSent,
+                                            report.unreachable.size
+                                        )
                                 }
                             )
                         }
@@ -348,8 +443,7 @@ fun ManageGroupDialog(
                         )
                     }
                     Text(
-                        "Use this if a member's phone may have been taken. Everything sent " +
-                            "afterwards will be unreadable to whoever holds the old key.",
+                        stringResource(R.string.group_rekey_warning),
                         fontSize = 10.sp,
                         color = TextMuted,
                         lineHeight = 14.sp
@@ -378,6 +472,7 @@ fun ManageGroupDialog(
 private fun MemberRow(
     label: String,
     trailing: String?,
+    trailingColor: Color = TextMuted,
     actionLabel: String?,
     onAction: () -> Unit
 ) {
@@ -392,7 +487,7 @@ private fun MemberRow(
                 Text(
                     it,
                     fontSize = 9.sp,
-                    color = if (it == "verified") EmergencyGreen else TextMuted
+                    color = trailingColor
                 )
             }
         }
@@ -401,7 +496,7 @@ private fun MemberRow(
                 Text(
                     it,
                     fontSize = 10.sp,
-                    color = if (it == "Remove") SignalRed else NeonCyan
+                    color = if (it.startsWith("Remove")) SignalRed else NeonCyan
                 )
             }
         }

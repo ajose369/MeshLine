@@ -9,7 +9,9 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -48,11 +50,51 @@ data class PeerNodeEntity(
 
 /** The outcome of a membership change, for a UI that must not overstate it. */
 data class GroupRekeyReport(
+    /** Invite packets queued into custody; does not prove any member holds the key. */
     val invitesSent: Int,
-    /** Members with no pairwise session, who did not receive the new key. */
+    /** Members with no pairwise session, for whom no update packet could be built. */
     val unreachable: List<String>
 ) {
+    /** True only when a packet was queued for every remaining member (still unconfirmed). */
     val isComplete: Boolean get() = unreachable.isEmpty()
+}
+
+/** A group member's standing on the current key epoch, as reported by the core. */
+enum class MemberEpochState {
+    ACKNOWLEDGED,
+    QUEUED,
+    NOT_SENT;
+
+    companion object {
+        fun fromWire(raw: String): MemberEpochState = when (raw) {
+            "Acknowledged" -> ACKNOWLEDGED
+            "Queued" -> QUEUED
+            else -> NOT_SENT
+        }
+    }
+}
+
+/** Per-member epoch acknowledgement state for an admin-owned group. */
+data class MemberEpochStatus(
+    val memberId: String,
+    val ackedEpoch: Int?,
+    val state: MemberEpochState
+)
+
+/** Admin-only snapshot of who has confirmed the group's current key epoch. */
+data class GroupEpochStatus(
+    val groupId: String,
+    val epoch: Int,
+    val members: List<MemberEpochStatus>
+) {
+    fun statusFor(memberId: String): MemberEpochStatus? =
+        members.firstOrNull { it.memberId == memberId }
+
+    val pendingCount: Int
+        get() = members.count { it.state != MemberEpochState.ACKNOWLEDGED }
+
+    val hasQueued: Boolean
+        get() = members.any { it.state == MemberEpochState.QUEUED }
 }
 
 /**
@@ -112,9 +154,12 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     private val pinStore = ConcurrentHashMap<String, ResourcePinEntity>()
     private val peerStore = ConcurrentHashMap<String, PeerNodeEntity>()
     private val groupStore = ConcurrentHashMap<String, GroupEntity>()
+    private val groupEpochStatusStore = ConcurrentHashMap<String, GroupEpochStatus>()
+    private val lastGroupResendMillis = ConcurrentHashMap<String, Long>()
     private val custodyStore = ConcurrentHashMap<String, CustodyPacket>()
     private val custodyOrder = ConcurrentLinkedQueue<String>()
     private val custodyLock = Any()
+    private val wipeGeneration = AtomicInteger(0)
 
     private val _messagesFlow = MutableStateFlow<List<MessageEntity>>(emptyList())
     val messagesFlow: StateFlow<List<MessageEntity>> = _messagesFlow.asStateFlow()
@@ -135,6 +180,10 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     private val _groupsFlow = MutableStateFlow<List<GroupEntity>>(emptyList())
     val groupsFlow: StateFlow<List<GroupEntity>> = _groupsFlow.asStateFlow()
 
+    private val _groupEpochStatusesFlow = MutableStateFlow<Map<String, GroupEpochStatus>>(emptyMap())
+    val groupEpochStatusesFlow: StateFlow<Map<String, GroupEpochStatus>> =
+        _groupEpochStatusesFlow.asStateFlow()
+
     /**
      * Persistence runs off the caller's thread. Writing the message history
      * involves an AES operation and a file rewrite, and doing that inline would
@@ -143,16 +192,12 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     private val persistExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "mesh-persist").apply { isDaemon = true }
     }
+    private val paceExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "mesh-group-pace").apply { isDaemon = true }
+    }
     private val persistPending = AtomicBoolean(false)
 
-    init {
-        // Whatever the core restored is authoritative for groups and sessions;
-        // the message history is ours.
-        messageStore.putAll(EncryptedMessageStore.load(context).associateBy { it.msgId })
-        publishMessages()
-        syncGroups()
-    }
-
+    // Initialised before `init` because `syncGroups()` reads `groupsJsonInvoker`.
     internal var createSosPacketInvoker: (String, Double?, Double?, Float?) -> MeshCoreBridge.CreatedPacket? =
         MeshCoreBridge::createSosPacket
     internal var createChatPacketInvoker: (String, String) -> MeshCoreBridge.CreatedPacket? =
@@ -161,6 +206,38 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         MeshCoreBridge::createGroupChatPacket
     internal var processIncomingInvoker: (ByteArray) -> String? =
         MeshCoreBridge::processIncoming
+    internal var addToGroupInvoker: (String, String) -> String? =
+        MeshCoreBridge::addToGroup
+    internal var resendGroupUpdatesInvoker: (String) -> String? =
+        MeshCoreBridge::resendGroupUpdates
+    internal var removeAndRotateInvoker: (String, String) -> String? =
+        MeshCoreBridge::removeAndRotate
+    internal var rekeyGroupInvoker: (String) -> String? =
+        MeshCoreBridge::rekeyGroup
+    internal var groupEpochStatusInvoker: (String) -> String? =
+        MeshCoreBridge::groupEpochStatusJson
+    internal var hasSessionInvoker: (String) -> Boolean =
+        MeshCoreBridge::hasSession
+    internal var groupsJsonInvoker: () -> String? =
+        MeshCoreBridge::groupsJson
+    internal var groupInviteScheduler: (delayMillis: Long, task: () -> Unit) -> Unit =
+        { delayMillis, task ->
+            try {
+                paceExecutor.schedule(task, delayMillis, TimeUnit.MILLISECONDS)
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not schedule paced group invite.", e)
+            }
+        }
+    @androidx.annotation.VisibleForTesting
+    internal var onPersistScheduled: (() -> Unit)? = null
+
+    init {
+        // Whatever the core restored is authoritative for groups and sessions;
+        // the message history is ours.
+        messageStore.putAll(EncryptedMessageStore.load(context).associateBy { it.msgId })
+        publishMessages()
+        syncGroups()
+    }
 
     companion object {
         private const val TAG = "MeshStore"
@@ -179,6 +256,15 @@ class StoreAndForwardManager private constructor(private val context: Context) {
          * Tracked separately so relayed traffic can never evict the user's own SOS or chat.
          */
         const val MAX_ORIGINATED_CUSTODY_PACKETS = 256
+
+        /** Relays allow a burst of 10 packets per sender before enforcing 2 packets/sec. */
+        const val GROUP_INVITE_BURST_LIMIT = 10
+
+        /** Safe spacing beyond 10 packets (just under 2 packets/sec). */
+        const val GROUP_INVITE_PACE_MILLIS = 550L
+
+        /** Minimum gap between automatic retries of queued group key updates. */
+        const val GROUP_UPDATE_RETRY_INTERVAL_MILLIS = 60_000L
 
         @Volatile
         private var INSTANCE: StoreAndForwardManager? = null
@@ -299,24 +385,54 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     }
 
     /**
-     * Invites a peer into a group.
+     * Adds a peer to a group under a rotated epoch and queues an invite for
+     * every member (old and new), so existing members learn about the new peer
+     * and the new peer cannot read earlier traffic.
      *
-     * Returns false when there is no pairwise session with them: the group key
-     * travels inside that session, so there is no way to add someone you have
-     * not completed a handshake with. The UI should offer to set up the secure
-     * link first rather than presenting this as an error.
+     * Returns null when nothing changed (not the group admin, or no pairwise
+     * session with the peer yet).
      */
-    fun inviteToGroup(groupIdHex: String, peerIdHex: String): Boolean {
-        val packet = MeshCoreBridge.inviteToGroup(groupIdHex, peerIdHex)
-        if (packet == null) {
-            Log.w(TAG, "Invite not sent: no session with $peerIdHex, or not the group admin.")
-            return false
-        }
-        addCustodyPacket(packet, sourceAddress = null, originated = true, ttlMillis = null)
-        syncGroups()
-        schedulePersist()
-        return true
+    fun addToGroup(groupIdHex: String, peerIdHex: String): GroupRekeyReport? =
+        applyRekey(addToGroupInvoker(groupIdHex, peerIdHex))
+
+    /**
+     * Deprecated wrapper kept so any remaining caller goes through [addToGroup]
+     * rather than the single-packet bridge call that left existing members stranded (H5).
+     */
+    @Deprecated(
+        "Use addToGroup() so callers can report unreachable members honestly.",
+        ReplaceWith("addToGroup(groupIdHex, peerIdHex)")
+    )
+    fun inviteToGroup(groupIdHex: String, peerIdHex: String): Boolean =
+        addToGroup(groupIdHex, peerIdHex) != null
+
+    /**
+     * Rebuilds and queues the current epoch's invite for every member who has
+     * not confirmed it yet. Call when a new session opens or on a slow retry timer.
+     */
+    fun resendGroupUpdates(groupIdHex: String): GroupRekeyReport? =
+        applyRekey(resendGroupUpdatesInvoker(groupIdHex))
+
+    /**
+     * Slow-timer retry for groups with queued (unconfirmed) epoch updates.
+     * Skips resends inside [GROUP_UPDATE_RETRY_INTERVAL_MILLIS] so UI ticks
+     * cannot flood the relay bucket.
+     */
+    fun resendQueuedGroupUpdatesIfDue(
+        groupIdHex: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): GroupRekeyReport? {
+        val status = groupEpochStatusStore[groupIdHex] ?: return null
+        if (!status.hasQueued) return null
+        val last = lastGroupResendMillis[groupIdHex] ?: 0L
+        if (nowMillis - last < GROUP_UPDATE_RETRY_INTERVAL_MILLIS) return null
+        lastGroupResendMillis[groupIdHex] = nowMillis
+        return resendGroupUpdates(groupIdHex)
     }
+
+    /** Returns the cached admin-only epoch status for [groupIdHex], if known. */
+    fun groupEpochStatus(groupIdHex: String): GroupEpochStatus? =
+        groupEpochStatusStore[groupIdHex]
 
     /**
      * Builds, records, and queues an encrypted group message.
@@ -358,43 +474,75 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     }
 
     /**
-     * Removes a member and rotates the group key so they cannot read anything
-     * sent afterwards.
+     * Removes a member and rotates the group key so they are sent nothing and
+     * cannot read anything sent afterwards — the recovery flow for a seized or
+     * compromised device.
      *
-     * The report names members that could not be re-keyed. That is not a detail
-     * to swallow: until they are reachable again they will see group traffic
-     * they cannot decrypt, and the admin needs to know that.
+     * The report names members with no session who could not have an update queued.
      */
-    fun removeFromGroup(groupIdHex: String, peerIdHex: String): GroupRekeyReport? =
-        applyRekey(MeshCoreBridge.removeFromGroup(groupIdHex, peerIdHex))
+    fun removeAndRotate(groupIdHex: String, peerIdHex: String): GroupRekeyReport? =
+        applyRekey(removeAndRotateInvoker(groupIdHex, peerIdHex))
 
-    /** Rotates a group key without changing membership, after a suspected compromise. */
+    /** Alias for [removeAndRotate]. */
+    fun removeFromGroup(groupIdHex: String, peerIdHex: String): GroupRekeyReport? =
+        removeAndRotate(groupIdHex, peerIdHex)
+
+    /**
+     * Rotates a group key without changing membership. Every current member is
+     * sent the new key, including any seized phone — use [removeAndRotate] instead
+     * when a device may have been taken.
+     */
     fun rekeyGroup(groupIdHex: String): GroupRekeyReport? =
-        applyRekey(MeshCoreBridge.rekeyGroup(groupIdHex))
+        applyRekey(rekeyGroupInvoker(groupIdHex))
 
     private fun applyRekey(json: String?): GroupRekeyReport? {
         if (json == null) return null
         return try {
             val obj = JSONObject(json)
-            val packets = obj.getJSONArray("invite_packets_hex")
-            for (i in 0 until packets.length()) {
-                addCustodyPacket(
-                    packet = packets.getString(i).hexToBytes(),
-                    sourceAddress = null,
-                    originated = true,
-                    ttlMillis = null
-                )
-            }
+            val packetsArray = obj.getJSONArray("invite_packets_hex")
+            val packets = (0 until packetsArray.length())
+                .map { packetsArray.getString(it).hexToBytes() }
             val unreachableArray = obj.getJSONArray("unreachable")
             val unreachable = (0 until unreachableArray.length())
                 .map { unreachableArray.getString(it) }
 
+            enqueueGroupInvitePackets(packets)
             syncGroups()
             schedulePersist()
-            GroupRekeyReport(invitesSent = packets.length(), unreachable = unreachable)
+            GroupRekeyReport(invitesSent = packets.size, unreachable = unreachable)
         } catch (e: Exception) {
             Log.w(TAG, "Malformed rekey result from mesh core.", e)
             null
+        }
+    }
+
+    /**
+     * Enqueues group key updates within the relay's per-sender burst (10) and
+     * steady-state rate (2/sec), preventing large rotations from throttling themselves.
+     */
+    private fun enqueueGroupInvitePackets(packets: List<ByteArray>) {
+        val generation = wipeGeneration.get()
+        packets.forEachIndexed { index, packet ->
+            if (index < GROUP_INVITE_BURST_LIMIT) {
+                addCustodyPacket(
+                    packet = packet,
+                    sourceAddress = null,
+                    originated = true,
+                    ttlMillis = null
+                )
+            } else {
+                val delayMs = (index - GROUP_INVITE_BURST_LIMIT + 1) * GROUP_INVITE_PACE_MILLIS
+                groupInviteScheduler(delayMs) {
+                    if (wipeGeneration.get() == generation) {
+                        addCustodyPacket(
+                            packet = packet,
+                            sourceAddress = null,
+                            originated = true,
+                            ttlMillis = null
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -408,9 +556,9 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         return left
     }
 
-    /** Re-reads the group list from the core, which is authoritative. */
+    /** Re-reads the group list and admin epoch statuses from the core. */
     fun syncGroups() {
-        val jsonStr = MeshCoreBridge.groupsJson() ?: return
+        val jsonStr = groupsJsonInvoker() ?: return
         try {
             val array = JSONArray(jsonStr)
             val seen = mutableSetOf<String>()
@@ -431,8 +579,84 @@ class StoreAndForwardManager private constructor(private val context: Context) {
             }
             groupStore.keys.retainAll(seen)
             _groupsFlow.value = groupStore.values.sortedBy { it.name }
+            syncGroupEpochStatuses()
         } catch (e: Exception) {
             Log.w(TAG, "Could not parse groups from mesh core.", e)
+        }
+    }
+
+    /** Refreshes the admin-only epoch status snapshot for one group. */
+    fun syncGroupEpochStatus(groupIdHex: String): GroupEpochStatus? {
+        val jsonStr = groupEpochStatusInvoker(groupIdHex)
+        if (jsonStr == null) {
+            if (groupEpochStatusStore.remove(groupIdHex) != null) {
+                _groupEpochStatusesFlow.value = groupEpochStatusStore.toMap()
+            }
+            return null
+        }
+        return try {
+            val status = parseGroupEpochStatus(jsonStr)
+            groupEpochStatusStore[status.groupId] = status
+            _groupEpochStatusesFlow.value = groupEpochStatusStore.toMap()
+            status
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not parse group epoch status from mesh core.", e)
+            null
+        }
+    }
+
+    /** Refreshes epoch statuses for every admin-owned group and prunes stale entries. */
+    fun syncGroupEpochStatuses() {
+        val adminIds = groupStore.values.filter { it.isAdmin }.map { it.groupId }.toSet()
+        groupEpochStatusStore.keys.retainAll(adminIds)
+        for (groupId in adminIds) {
+            val jsonStr = groupEpochStatusInvoker(groupId)
+            if (jsonStr == null) {
+                groupEpochStatusStore.remove(groupId)
+                continue
+            }
+            try {
+                val status = parseGroupEpochStatus(jsonStr)
+                groupEpochStatusStore[status.groupId] = status
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not parse group epoch status for $groupId.", e)
+            }
+        }
+        _groupEpochStatusesFlow.value = groupEpochStatusStore.toMap()
+    }
+
+    private fun parseGroupEpochStatus(jsonStr: String): GroupEpochStatus {
+        val obj = JSONObject(jsonStr)
+        val membersArray = obj.getJSONArray("members")
+        val members = (0 until membersArray.length()).map { i ->
+            val m = membersArray.getJSONObject(i)
+            MemberEpochStatus(
+                memberId = m.getString("member_id"),
+                ackedEpoch = if (m.has("acked_epoch") && !m.isNull("acked_epoch")) {
+                    m.getInt("acked_epoch")
+                } else {
+                    null
+                },
+                state = MemberEpochState.fromWire(m.getString("state"))
+            )
+        }
+        return GroupEpochStatus(
+            groupId = obj.getString("group_id"),
+            epoch = obj.getInt("epoch"),
+            members = members
+        )
+    }
+
+    private fun resendPendingGroupUpdatesForMember(peerIdHex: String, includeQueued: Boolean) {
+        for (group in groupStore.values) {
+            if (!group.isAdmin) continue
+            val status = groupEpochStatusStore[group.groupId] ?: continue
+            val memberStatus = status.statusFor(peerIdHex) ?: continue
+            val needsResend = memberStatus.state == MemberEpochState.NOT_SENT ||
+                (includeQueued && memberStatus.state == MemberEpochState.QUEUED)
+            if (needsResend) {
+                resendGroupUpdates(group.groupId)
+            }
         }
     }
 
@@ -834,15 +1058,30 @@ class StoreAndForwardManager private constructor(private val context: Context) {
                 }
 
                 "Ack" -> if (addressedToUs) {
-                    obj.optStringOrNull("acked_message_id")?.let { ackedId ->
-                        markDelivered(ackedId)
+                    val epochAck = obj.optJSONObject("group_epoch_ack")
+                    if (epochAck != null) {
+                        val ackGroupId = epochAck.optStringOrNull("group_id")
+                        if (ackGroupId != null) {
+                            syncGroupEpochStatus(ackGroupId)
+                        } else {
+                            syncGroupEpochStatuses()
+                        }
+                        schedulePersist()
+                    } else {
+                        obj.optStringOrNull("acked_message_id")?.let { ackedId ->
+                            markDelivered(ackedId)
+                        }
                     }
                 }
 
                 "ResourcePin" -> syncResourcePins()
 
                 "NoiseHandshake" -> {
+                    val hadSession = peerStore[senderId]?.hasSecureSession == true
                     refreshPeerSessionState(senderId)
+                    if (hasSessionInvoker(senderId)) {
+                        resendPendingGroupUpdatesForMember(senderId, includeQueued = !hadSession)
+                    }
                     // A completed handshake produced session keys worth keeping,
                     // so the next launch does not have to redo it.
                     schedulePersist()
@@ -918,7 +1157,7 @@ class StoreAndForwardManager private constructor(private val context: Context) {
             hopCount = hopCount
         )
         val now = System.currentTimeMillis()
-        val hasSession = MeshCoreBridge.hasSession(nodeId)
+        val hasSession = hasSessionInvoker(nodeId)
         val isVerified = MeshCoreBridge.isPeerVerified(nodeId)
 
         peerStore[nodeId] = RadarProjection.mergePeerObservation(
@@ -934,7 +1173,7 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     private fun refreshPeerSessionState(nodeId: String) {
         peerStore[nodeId]?.let {
             peerStore[nodeId] = it.copy(
-                hasSecureSession = MeshCoreBridge.hasSession(nodeId),
+                hasSecureSession = hasSessionInvoker(nodeId),
                 isVerified = MeshCoreBridge.isPeerVerified(nodeId)
             )
             publishPeers()
@@ -1080,6 +1319,7 @@ class StoreAndForwardManager private constructor(private val context: Context) {
      * folded into a write that has already read its snapshot.
      */
     private fun schedulePersist() {
+        onPersistScheduled?.invoke()
         if (!persistPending.compareAndSet(false, true)) return
         try {
             persistExecutor.execute {
@@ -1125,10 +1365,13 @@ class StoreAndForwardManager private constructor(private val context: Context) {
      * everyone would have to re-verify.
      */
     fun panicWipe() {
+        wipeGeneration.incrementAndGet()
         MeshCoreBridge.wipeSecureState()
 
         messageStore.clear()
         groupStore.clear()
+        groupEpochStatusStore.clear()
+        lastGroupResendMillis.clear()
         peerStore.clear()
         clearCustody()
 
@@ -1138,6 +1381,7 @@ class StoreAndForwardManager private constructor(private val context: Context) {
         publishMessages()
         publishPeers()
         _groupsFlow.value = emptyList()
+        _groupEpochStatusesFlow.value = emptyMap()
         Log.w(TAG, "Secure state wiped on user request.")
     }
 
