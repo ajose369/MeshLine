@@ -2,15 +2,22 @@
 <!--
   API 31+ backup and device-transfer rules.
 
-  See backup_rules.xml for why the mesh identity is never included: the wrapping
-  key is device-bound, and a duplicated identity would mean two nodes sharing one
-  mesh id.
+  See backup_rules.xml for why the mesh identity and sealed secure state are
+  never included: restoring an older mesh_secure_state.bin under a surviving
+  Keystore key would roll back session counters and reopen nonce reuse
+  (REVIEW C1, A-RFC-001).
 -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="meshline_identity.xml" />
+        <exclude domain="sharedpref" path="meshline_state.xml" />
+        <exclude domain="file" path="mesh_secure_state.bin" />
+        <exclude domain="file" path="mesh_secure_state.bin.tmp" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="meshline_identity.xml" />
+        <exclude domain="sharedpref" path="meshline_state.xml" />
+        <exclude domain="file" path="mesh_secure_state.bin" />
+        <exclude domain="file" path="mesh_secure_state.bin.tmp" />
     </device-transfer>
 </data-extraction-rules>

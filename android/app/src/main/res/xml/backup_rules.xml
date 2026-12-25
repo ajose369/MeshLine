@@ -6,7 +6,14 @@
   Keystore key that never leaves the device, so a restored copy on another
   handset could not be decrypted anyway; worse, restoring the same identity onto
   a second device would put two nodes on the mesh claiming one id.
+
+  The sealed secure state (and its temp file / wrapped key prefs) are excluded
+  too: restoring an older mesh_secure_state.bin under a surviving Keystore key
+  would roll back session counters and reopen nonce reuse (REVIEW C1, A-RFC-001).
 -->
 <full-backup-content>
     <exclude domain="sharedpref" path="meshline_identity.xml" />
+    <exclude domain="sharedpref" path="meshline_state.xml" />
+    <exclude domain="file" path="mesh_secure_state.bin" />
+    <exclude domain="file" path="mesh_secure_state.bin.tmp" />
 </full-backup-content>
