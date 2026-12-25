@@ -218,18 +218,20 @@ class MeshLocationProviderTest {
             }
             assertEquals(10.0, emissions.first()!!.latitude, 0.0)
 
-            // Future-dated and stale active callbacks must be ignored without replacing fresh fix.
+            // Simulate stale FIRST so Robolectric's minTime throttle does not drop
+            // it behind the future-dated fix; future is ~305s later so both reach
+            // onLocationChanged and must be ignored without replacing the fresh fix.
             shadowLocationManager.simulateLocation(
                 makeLocation(
-                    lat = 99.0,
-                    elapsedNanos = now + 5_000_000_000L,
+                    lat = 88.0,
+                    elapsedNanos = now - MeshLocationProvider.MAX_FIX_AGE_NANOS - 1L,
                     wallTimeMillis = baseWall + 10_000L
                 )
             )
             shadowLocationManager.simulateLocation(
                 makeLocation(
-                    lat = 88.0,
-                    elapsedNanos = now - MeshLocationProvider.MAX_FIX_AGE_NANOS - 1L,
+                    lat = 99.0,
+                    elapsedNanos = now + 5_000_000_000L,
                     wallTimeMillis = baseWall + 20_000L
                 )
             )

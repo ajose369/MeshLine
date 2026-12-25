@@ -236,9 +236,9 @@ class MeshLocationProvider internal constructor(
         val latest = AtomicReference<Fix?>(initial)
         trySend(initial)
 
-        // Explicit implementation instead of a SAM lambda: on API 26-28
-        // (minSdk 26), LocationListener has no default methods for provider
-        // state callbacks and a lambda throws AbstractMethodError at runtime.
+        // Explicit implementation instead of a SAM lambda: on pre-API-30 devices
+        // (minSdk 26), LocationListener callbacks may lack default methods and a
+        // lambda throws AbstractMethodError at runtime.
         val listener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
                 val now = clockNanos()
