@@ -40,4 +40,10 @@
     <string name="group_rekey_queued_partial">%1$d key update(s) queued; %2$d member(s) have no encrypted link yet and cannot get the new key.</string>
     <string name="group_rekey_warning">Rotates the key for all current members, including any seized phone. If a member\'s phone may have been taken, tap Remove &amp; rotate next to that member instead.</string>
     <string name="group_chat_waiting_members">Waiting for %1$d member(s) to confirm key v%2$d</string>
+
+    <!-- Location freshness -->
+    <string name="location_fix_expired_searching">Fix expired — searching…</string>
+    <string name="location_map_fix_expired">Position fix expired — waiting for a fresh fix</string>
+    <string name="location_pin_fix_expired">Position fix expired — wait for a fresh fix before placing a pin.</string>
+    <string name="location_pin_fix_required">A position fix is needed before placing a pin.</string>
 </resources>

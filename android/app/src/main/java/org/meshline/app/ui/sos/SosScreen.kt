@@ -33,10 +33,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import org.meshline.app.R
 import org.meshline.app.bridge.MeshCoreBridge
 import org.meshline.app.db.StoreAndForwardManager
 import org.meshline.app.location.MeshLocationProvider
@@ -63,14 +65,25 @@ fun SosScreen() {
     var result by remember { mutableStateOf<SosResult>(SosResult.Idle) }
     var isSending by remember { mutableStateOf(false) }
     var fix by remember { mutableStateOf<MeshLocationProvider.Fix?>(null) }
+    var fixExpired by remember { mutableStateOf(false) }
+    var nowElapsedNanos by remember { mutableLongStateOf(locationProvider.nowElapsedRealtimeNanos()) }
     var custody by remember { mutableIntStateOf(store.pendingOutboundCount()) }
 
     // The queue drains from the relay service, not from here, so poll it rather
-    // than trying to observe a structure that has no change notification.
+    // than trying to observe a structure that has no change notification. Also
+    // advance the monotonic clock so a retained fix visibly expires even if no
+    // new location callback ever arrives.
     LaunchedEffect(Unit) {
         while (true) {
             custody = store.pendingOutboundCount()
-            delay(2_000)
+            val now = locationProvider.nowElapsedRealtimeNanos()
+            nowElapsedNanos = now
+            val retained = fix
+            if (retained != null && locationProvider.revalidate(retained, now) == null) {
+                fix = null
+                fixExpired = true
+            }
+            delay(MeshLocationProvider.REVALIDATION_INTERVAL_MILLIS)
         }
     }
 
@@ -79,7 +92,16 @@ fun SosScreen() {
     // for a fix recently the cache is empty, which would send every SOS without
     // coordinates.
     LaunchedEffect(Unit) {
-        locationProvider.positionUpdates().collect { fix = it }
+        locationProvider.positionUpdates().collect { next ->
+            nowElapsedNanos = locationProvider.nowElapsedRealtimeNanos()
+            if (next != null) {
+                fix = next
+                fixExpired = false
+            } else {
+                if (fix != null) fixExpired = true
+                fix = null
+            }
+        }
     }
 
     val isBroadcasting = result is SosResult.Sent
@@ -140,7 +162,14 @@ fun SosScreen() {
             onSend = {
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                 isSending = true
-                val current = fix
+                val now = locationProvider.nowElapsedRealtimeNanos()
+                nowElapsedNanos = now
+                val retained = fix
+                val current = locationProvider.revalidate(retained, now)
+                if (retained != null && current == null) {
+                    fixExpired = true
+                }
+                fix = current
                 result = when {
                     !MeshCoreBridge.isReady() ->
                         SosResult.Failed(MeshCoreBridge.unavailableReason())
@@ -205,18 +234,20 @@ fun SosScreen() {
             SosResult.Idle -> Unit
         }
 
-        val currentFix = fix
+        val currentFix = locationProvider.revalidate(fix, nowElapsedNanos)
+        val isFixExpired = fixExpired || (fix != null && currentFix == null)
         GlassCard(modifier = Modifier.fillMaxWidth()) {
             Eyebrow("Readiness", TextMuted)
             Spacer(Modifier.height(12.dp))
             ReadoutRow(
                 label = "Your position",
-                value = currentFix?.formatted() ?: when {
-                    // Distinguish the three reasons a fix is missing, so the
-                    // user knows whether it is worth waiting or whether they
-                    // need to change a setting.
+                value = currentFix?.formattedWithAge(nowElapsedNanos) ?: when {
+                    // Distinguish the reasons a fix is missing, so the user
+                    // knows whether it is worth waiting or whether they need
+                    // to change a setting.
                     !MeshPermissions.canUseLocation(context) -> "Permission not granted"
                     !locationProvider.isLocationEnabled() -> "Location is turned off"
+                    isFixExpired -> stringResource(R.string.location_fix_expired_searching)
                     else -> "Searching…"
                 },
                 valueColor = if (currentFix != null) NeonCyan else SafetyAmber,
