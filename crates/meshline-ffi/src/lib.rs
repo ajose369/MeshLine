@@ -484,8 +484,23 @@ struct GroupJson {
 /// landed everywhere.
 #[derive(Serialize)]
 struct RekeyJson {
+    /// The same packets as `invites`, in the same order. Kept for builds that
+    /// predate `invites` (B-RFC-002).
     invite_packets_hex: Vec<String>,
+    /// One entry per packet, saying who it is for, so the app can drop a single
+    /// member's invite when that member's `group_epoch_ack` arrives instead of
+    /// waiting for the whole group.
+    invites: Vec<InviteJson>,
     unreachable: Vec<String>,
+}
+
+/// One member's invite. `epoch` is the epoch the packet carries: a
+/// `group_epoch_ack` from `member_id` for this epoch or a later one settles it.
+#[derive(Serialize)]
+struct InviteJson {
+    member_id: String,
+    epoch: u32,
+    packet_hex: String,
 }
 
 /// A member's confirmation of an epoch. Unlike `invite_packets_hex`, this is
@@ -537,15 +552,32 @@ fn group_epoch_status_json(status: &GroupEpochStatus) -> GroupEpochStatusJson {
     }
 }
 
+/// Both packet lists come from one pass, so they can never disagree. A packet
+/// that cannot be serialised is never sent, so its member is reported as
+/// unreachable rather than silently dropped from both lists.
 fn rekey_json(result: &GroupRekeyResult) -> RekeyJson {
+    let mut invite_packets_hex = Vec::with_capacity(result.invites.len());
+    let mut invites = Vec::with_capacity(result.invites.len());
+    let mut unreachable: Vec<String> = result.unreachable.iter().map(|m| to_hex(m)).collect();
+    for packet in &result.invites {
+        let member_id = to_hex(&packet.header.recipient_id);
+        match packet.to_bytes() {
+            Ok(bytes) => {
+                let packet_hex = to_hex(&bytes);
+                invite_packets_hex.push(packet_hex.clone());
+                invites.push(InviteJson {
+                    member_id,
+                    epoch: result.epoch,
+                    packet_hex,
+                });
+            }
+            Err(_) => unreachable.push(member_id),
+        }
+    }
     RekeyJson {
-        invite_packets_hex: result
-            .invites
-            .iter()
-            .filter_map(|p| p.to_bytes().ok())
-            .map(|b| to_hex(&b))
-            .collect(),
-        unreachable: result.unreachable.iter().map(|m| to_hex(m)).collect(),
+        invite_packets_hex,
+        invites,
+        unreachable,
     }
 }
 
@@ -1182,6 +1214,7 @@ pub extern "system" fn Java_org_meshline_app_bridge_MeshCoreBridge_nativeUpdateB
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meshline_core::packet::schema::MAX_PACKET_BYTES;
 
     #[test]
     fn hex_round_trips() {
@@ -1253,6 +1286,103 @@ mod tests {
         let outcome = receiver.process_incoming(&sos.to_bytes().unwrap()).unwrap();
         let json = serde_json::to_value(receive_result_json(outcome)).unwrap();
         assert!(json.get("hops_on_arrival").is_none());
+    }
+
+    /// A completed XX handshake with nonce reservations written, so both sides
+    /// can encrypt to each other.
+    fn handshake(a: &MeshNode, b: &MeshNode) {
+        let m1 = a.begin_handshake(b.node_id).unwrap();
+        let m2 = b
+            .process_incoming(&m1.to_bytes().unwrap())
+            .unwrap()
+            .handshake_reply
+            .unwrap();
+        let m3 = a
+            .process_incoming(&m2.to_bytes().unwrap())
+            .unwrap()
+            .handshake_reply
+            .unwrap();
+        b.process_incoming(&m3.to_bytes().unwrap()).unwrap();
+        for node in [a, b] {
+            node.export_secure_state(&[0u8; 32]).unwrap();
+            node.commit_secure_state();
+        }
+    }
+
+    /// B-RFC-002: the app matches a member's `group_epoch_ack` to that member's
+    /// queued invite by `member_id` and `epoch`, so both JSON shapes must use the
+    /// same strings and number, and each entry must describe its own packet.
+    #[test]
+    fn rekey_json_names_the_member_and_epoch_of_every_invite() {
+        let (alice, bob, carol) = (MeshNode::new(), MeshNode::new(), MeshNode::new());
+        handshake(&alice, &bob);
+        handshake(&alice, &carol);
+        let gid = alice.create_group("g").unwrap();
+        for invite in alice.add_to_group(&gid, bob.node_id).unwrap().invites {
+            bob.process_incoming(&invite.to_bytes().unwrap()).unwrap();
+        }
+
+        let update = alice.add_to_group(&gid, carol.node_id).unwrap();
+        let json = serde_json::to_value(rekey_json(&update)).unwrap();
+        let epoch = alice.group_epoch_status(&gid).unwrap().epoch;
+
+        let invites = json["invites"].as_array().unwrap();
+        let legacy = json["invite_packets_hex"].as_array().unwrap();
+        assert_eq!(invites.len(), 2, "one invite each for Bob and Carol");
+        assert_eq!(legacy.len(), invites.len());
+        let mut members = Vec::new();
+        for (invite, legacy_hex) in invites.iter().zip(legacy) {
+            assert_eq!(
+                invite["packet_hex"], *legacy_hex,
+                "same packets, same order"
+            );
+            assert_eq!(invite["epoch"], epoch);
+            let bytes = from_hex(invite["packet_hex"].as_str().unwrap()).unwrap();
+            let packet = Packet::from_bytes(&bytes).unwrap();
+            assert_eq!(invite["member_id"], to_hex(&packet.header.recipient_id));
+            members.push(invite["member_id"].as_str().unwrap().to_owned());
+        }
+        members.sort();
+        let mut expected = vec![to_hex(&bob.node_id), to_hex(&carol.node_id)];
+        expected.sort();
+        assert_eq!(members, expected);
+        assert_eq!(json["unreachable"], serde_json::json!([]));
+
+        let to_carol = invites
+            .iter()
+            .find(|i| i["member_id"] == to_hex(&carol.node_id))
+            .unwrap();
+        let bytes = from_hex(to_carol["packet_hex"].as_str().unwrap()).unwrap();
+        let ack = carol.process_incoming(&bytes).unwrap().ack.unwrap();
+        let receipt = alice.process_incoming(&ack.to_bytes().unwrap()).unwrap();
+        let receipt = serde_json::to_value(receive_result_json(receipt)).unwrap();
+        let confirmed = &receipt["group_epoch_ack"];
+        assert_eq!(confirmed["group_id"], to_hex(&gid));
+        assert_eq!(confirmed["member_id"], to_carol["member_id"]);
+        assert_eq!(confirmed["epoch"], to_carol["epoch"]);
+    }
+
+    /// A packet that cannot be serialised is never sent, so its member must show
+    /// up as unreachable, not vanish from the result.
+    #[test]
+    fn an_invite_that_cannot_be_serialised_is_reported_unreachable() {
+        let mut oversized = MeshNode::new().create_public_sos("x", None).unwrap();
+        oversized.header.recipient_id = [0x22; 16];
+        oversized.payload = vec![0; MAX_PACKET_BYTES as usize + 1];
+        assert!(oversized.to_bytes().is_err());
+
+        let result = GroupRekeyResult {
+            invites: vec![oversized],
+            epoch: 4,
+            unreachable: vec![[0x11; 16]],
+        };
+        let json = serde_json::to_value(rekey_json(&result)).unwrap();
+        assert_eq!(json["invites"], serde_json::json!([]));
+        assert_eq!(json["invite_packets_hex"], serde_json::json!([]));
+        assert_eq!(
+            json["unreachable"],
+            serde_json::json!([to_hex(&[0x11; 16]), to_hex(&[0x22; 16])])
+        );
     }
 
     #[test]

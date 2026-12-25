@@ -232,8 +232,15 @@ object MeshCoreBridge {
     /**
      * Adds a peer to a group under a new key and epoch, so every member hears about
      * them and they get no key to earlier traffic. Returns JSON:
-     * `{"invite_packets_hex": [...], "unreachable": [...]}`. Queue every packet.
+     * `{"invite_packets_hex": [...], "invites": [{"member_id", "epoch", "packet_hex"}],
+     * "unreachable": [...]}`. Queue every packet.
      * That only means "queued"; [groupEpochStatusJson] says who confirmed.
+     * `invites` holds the same packets as `invite_packets_hex`, in the same order,
+     * each with the member it is addressed to and the epoch it carries (B-RFC-002).
+     * A `group_epoch_ack` whose `group_id` and `member_id` match and whose `epoch`
+     * is at least that `epoch` settles that member's invite, so it can leave the
+     * outbox while the others stay queued. A packet the core could not serialise is
+     * in neither list; its member is listed in `unreachable` instead.
      * A peer who is already a member just gets the current epoch again.
      * Null means nothing changed: not the admin, no session with the peer, or the
      * nonce reservation could not be written. May write to disk, so call it off
@@ -300,7 +307,8 @@ object MeshCoreBridge {
 
     /**
      * Removes a member and rotates the group key, returning JSON describing the
-     * invites to send and any members that could not be reached.
+     * invites to send and any members that could not be reached. Same JSON as
+     * [addToGroup].
      */
     fun removeFromGroup(groupIdHex: String, peerIdHex: String): String? = guarded {
         ensureNonceReservation()
@@ -309,7 +317,8 @@ object MeshCoreBridge {
 
     /**
      * Rotates a group key without changing membership. Every listed member gets the
-     * new key, including a seized phone; for that, use [removeAndRotate].
+     * new key, including a seized phone; for that, use [removeAndRotate]. Same
+     * JSON as [addToGroup].
      */
     fun rekeyGroup(groupIdHex: String): String? = guarded {
         ensureNonceReservation()

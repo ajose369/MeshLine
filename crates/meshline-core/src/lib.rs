@@ -80,9 +80,14 @@ pub enum MeshError {
 /// needs to be told that rather than discovering it through silence.
 #[derive(Debug, Clone)]
 pub struct GroupRekeyResult {
-    /// Invite packets to transmit, one per reachable member. Building one says
-    /// nothing about delivery: see [`MeshNode::group_epoch_status`].
+    /// Invite packets to transmit, one per reachable member, each addressed to
+    /// that member in `header.recipient_id`. Building one says nothing about
+    /// delivery: see [`MeshNode::group_epoch_status`].
     pub invites: Vec<Packet>,
+    /// The epoch every packet in `invites` carries. An app holding these in an
+    /// outbox drops a member's invite once that member acknowledges this epoch
+    /// or a later one, rather than waiting for the whole group to confirm.
+    pub epoch: u32,
     /// Members with no pairwise session, who therefore did not get the new key.
     pub unreachable: Vec<[u8; 16]>,
 }
@@ -669,6 +674,7 @@ impl MeshNode {
 
         Ok(GroupRekeyResult {
             invites,
+            epoch,
             unreachable,
         })
     }
@@ -2018,6 +2024,88 @@ mod tests {
         assert_eq!(alice.group_epoch_status(&gid).unwrap().epoch, epoch);
         assert_eq!(update.invites.len(), 1);
         assert_eq!(update.invites[0].header.recipient_id, bob.node_id);
+        assert_eq!(update.epoch, epoch);
+    }
+
+    /// B-RFC-002: the app drops one member's queued invite as soon as that
+    /// member's ACK arrives, matching the ACK to the invite by member and epoch.
+    /// That only works if the epoch reported with the invites is exactly the one
+    /// each member's ACK will carry, for every way a batch can be built.
+    #[test]
+    fn every_invite_batch_reports_the_epoch_its_acks_will_carry() {
+        let (alice, bob, carol, dave) = (
+            MeshNode::new(),
+            MeshNode::new(),
+            MeshNode::new(),
+            MeshNode::new(),
+        );
+        let gid = affinity_group(&alice, &bob, &carol);
+        handshake(&alice, &dave);
+
+        // Delivers each invite, feeds its ACK back to Alice, and checks that the
+        // confirmation names the invite's addressee and the batch's epoch.
+        let settle = |update: &GroupRekeyResult, to: &[&MeshNode]| {
+            assert_eq!(
+                update.epoch,
+                alice.group_epoch_status(&gid).unwrap().epoch,
+                "a batch carries the group's current epoch"
+            );
+            for invite in &update.invites {
+                let member = to
+                    .iter()
+                    .find(|n| n.node_id == invite.header.recipient_id)
+                    .expect("invite addressed to a known node");
+                let ack = member
+                    .process_incoming(&wire(invite))
+                    .unwrap()
+                    .ack
+                    .expect("a member acknowledges an invite it accepts");
+                let confirmed = alice
+                    .process_incoming(&wire(&ack))
+                    .unwrap()
+                    .group_epoch_ack
+                    .expect("an invite ACK confirms an epoch");
+                assert_eq!(
+                    confirmed,
+                    GroupEpochAck {
+                        group_id: gid,
+                        member: invite.header.recipient_id,
+                        epoch: update.epoch,
+                    }
+                );
+            }
+        };
+
+        let before = alice.group_epoch_status(&gid).unwrap().epoch;
+        let added = alice.add_to_group(&gid, dave.node_id).unwrap();
+        assert!(added.epoch > before, "adding a member rotates");
+        settle(&added, &[&bob, &carol, &dave]);
+
+        // Dave misses this rotation, so the resend carries the same epoch to him.
+        let rekeyed = alice.rekey_group(&gid).unwrap();
+        assert!(rekeyed.epoch > added.epoch);
+        let (to_dave, to_others): (Vec<Packet>, Vec<Packet>) = rekeyed
+            .invites
+            .iter()
+            .cloned()
+            .partition(|p| p.header.recipient_id == dave.node_id);
+        assert_eq!(to_dave.len(), 1);
+        settle(
+            &GroupRekeyResult {
+                invites: to_others,
+                ..rekeyed.clone()
+            },
+            &[&bob, &carol],
+        );
+        let resent = alice.resend_group_updates(&gid).unwrap();
+        assert_eq!(resent.epoch, rekeyed.epoch, "a resend does not rotate");
+        assert_eq!(resent.invites.len(), 1);
+        assert_eq!(resent.invites[0].header.recipient_id, dave.node_id);
+        settle(&resent, &[&dave]);
+
+        let removed = alice.remove_from_group(&gid, &carol.node_id).unwrap();
+        assert!(removed.epoch > rekeyed.epoch);
+        settle(&removed, &[&bob, &dave]);
     }
 
     #[test]

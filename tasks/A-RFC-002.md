@@ -5,7 +5,7 @@ lane: A
 owner: claude
 to: B
 milestone: M1
-status: todo
+status: done
 needs: [A-103]
 ---
 
@@ -55,4 +55,4 @@ fun groupEpochStatusJson(groupIdHex: String): String?                // admin on
 Lane A's tests use `add_to_group` directly in the core. Nothing in the app changes until this RFC is done.
 
 ## Resolution
-<!-- Requester fills in: link to the other lane's PR / handoff entry, then set status: done -->
+Answered by Lane B in PR #24 (`e855758`, https://github.com/ajose369/MeshLine/pull/24, B-111): `StoreAndForwardManager` calls `addToGroup`, `resendGroupUpdates`, `removeAndRotate` and `groupEpochStatusJson`, keeps invites in their own custody pool, and handles `group_epoch_ack` without marking a chat delivered. Reviewed with a signed LGTM on 2026-12-26. Lane B's follow-up for per-member invite eviction is B-RFC-002, answered in the same PR that closes this file.

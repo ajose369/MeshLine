@@ -5,7 +5,7 @@ lane: A
 owner: claude
 to: B
 milestone: M1
-status: todo
+status: done
 needs: []
 ---
 
@@ -31,4 +31,4 @@ Nothing is blocked. On another device the Keystore key is missing, so the blob w
 The exposure is a restore onto the same device while its Keystore key survives.
 
 ## Resolution
-<!-- Requester fills in: link to the other lane's PR / handoff entry, then set status: done -->
+Answered by Lane B in PR #25 (`ee70c25`, https://github.com/ajose369/MeshLine/pull/25): both backup rule files exclude `mesh_secure_state.bin`, its `.tmp` and `meshline_state.xml`. Reviewed with a signed LGTM on 2026-12-25. Closed by Lane A on 2026-12-26 in the B-RFC-002 PR.
