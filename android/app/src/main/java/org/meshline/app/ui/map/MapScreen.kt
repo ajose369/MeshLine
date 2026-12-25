@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.atan2
@@ -34,6 +35,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlinx.coroutines.delay
+import org.meshline.app.R
 import org.meshline.app.bridge.MeshCoreBridge
 import org.meshline.app.db.ResourcePinEntity
 import org.meshline.app.db.StoreAndForwardManager
@@ -57,13 +59,39 @@ fun MapScreen() {
     val pins by store.pinsFlow.collectAsState()
 
     var fix by remember { mutableStateOf<MeshLocationProvider.Fix?>(null) }
+    var fixExpired by remember { mutableStateOf(false) }
+    var nowElapsedNanos by remember { mutableLongStateOf(locationProvider.nowElapsedRealtimeNanos()) }
     var showAddSheet by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
 
     // Active position updates, for the same reason as the SOS screen: a pin
     // placed at a stale or absent fix points rescuers at the wrong place.
     LaunchedEffect(Unit) {
-        locationProvider.positionUpdates().collect { fix = it }
+        locationProvider.positionUpdates().collect { next ->
+            nowElapsedNanos = locationProvider.nowElapsedRealtimeNanos()
+            if (next != null) {
+                fix = next
+                fixExpired = false
+            } else {
+                if (fix != null) fixExpired = true
+                fix = null
+            }
+        }
+    }
+
+    // Advance the monotonic clock even when no callbacks arrive so stale
+    // bearings and the add-pin button turn off promptly.
+    LaunchedEffect(Unit) {
+        while (true) {
+            val now = locationProvider.nowElapsedRealtimeNanos()
+            nowElapsedNanos = now
+            val retained = fix
+            if (retained != null && locationProvider.revalidate(retained, now) == null) {
+                fix = null
+                fixExpired = true
+            }
+            delay(MeshLocationProvider.REVALIDATION_INTERVAL_MILLIS)
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -73,13 +101,20 @@ fun MapScreen() {
         }
     }
 
-    val sortedPins = remember(pins, fix) {
-        val current = fix
-        if (current == null) {
+    val currentFix = locationProvider.revalidate(fix, nowElapsedNanos)
+    val isFixExpired = fixExpired || (fix != null && currentFix == null)
+
+    val sortedPins = remember(pins, currentFix) {
+        if (currentFix == null) {
             pins
         } else {
             pins.sortedBy {
-                haversineMetres(current.latitude, current.longitude, it.latitude.toDouble(), it.longitude.toDouble())
+                haversineMetres(
+                    currentFix.latitude,
+                    currentFix.longitude,
+                    it.latitude.toDouble(),
+                    it.longitude.toDouble()
+                )
             }
         }
     }
@@ -92,10 +127,14 @@ fun MapScreen() {
         ScreenHeader(
             eyebrow = "Signed resource pins",
             title = "What is around you",
-            subtitle = fix?.let { "Bearings from ${it.formatted()}" }
-                ?: "Waiting for a position fix",
+            subtitle = currentFix?.let { "Bearings from ${it.formattedWithAge(nowElapsedNanos)}" }
+                ?: if (isFixExpired) {
+                    stringResource(R.string.location_map_fix_expired)
+                } else {
+                    "Waiting for a position fix"
+                },
             accent = SafetyAmber,
-            subtitleColor = if (fix != null) TextSecondary else SafetyAmber,
+            subtitleColor = if (currentFix != null) TextSecondary else SafetyAmber,
             trailing = {
                 AddButton(
                     expanded = showAddSheet,
@@ -114,11 +153,23 @@ fun MapScreen() {
         ) {
             Column {
                 AddPinCard(
-                    enabled = fix != null,
+                    enabled = currentFix != null,
                     onAdd = { label, type ->
-                        val current = fix
-                        notice = if (current == null) {
-                            "A position fix is needed before placing a pin."
+                        val now = locationProvider.nowElapsedRealtimeNanos()
+                        nowElapsedNanos = now
+                        val retained = fix
+                        val current = locationProvider.revalidate(retained, now)
+                        if (current == null) {
+                            val expired = retained != null || fixExpired
+                            if (retained != null) fixExpired = true
+                            fix = null
+                            notice = context.getString(
+                                if (expired) {
+                                    R.string.location_pin_fix_expired
+                                } else {
+                                    R.string.location_pin_fix_required
+                                }
+                            )
                         } else if (
                             store.createAndBroadcastPin(
                                 label = label,
@@ -129,9 +180,9 @@ fun MapScreen() {
                             )
                         ) {
                             showAddSheet = false
-                            "Pin signed and queued for the mesh."
+                            notice = "Pin signed and queued for the mesh."
                         } else {
-                            "Pin could not be created."
+                            notice = "Pin could not be created."
                         }
                     }
                 )
@@ -165,7 +216,7 @@ fun MapScreen() {
                 contentPadding = PaddingValues(bottom = 16.dp)
             ) {
                 items(sortedPins, key = { it.pinId }) { pin ->
-                    PinRow(pin, fix)
+                    PinRow(pin, currentFix)
                 }
             }
         }

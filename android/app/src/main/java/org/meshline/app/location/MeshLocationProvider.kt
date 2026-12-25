@@ -5,11 +5,15 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.getSystemService
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
 import org.meshline.app.permissions.MeshPermissions
 
 /**
@@ -19,33 +23,135 @@ import org.meshline.app.permissions.MeshPermissions
  * whole premise of this app is working where there is no network and possibly no
  * Google Play services either.
  *
+ * Freshness is measured strictly on the monotonic [SystemClock.elapsedRealtimeNanos]
+ * clock rather than wall-clock [Location.getTime], so NTP jumps, manual clock
+ * changes, or future-dated cached fixes cannot make a stale location look fresh.
+ *
  * There is no default or placeholder coordinate. An earlier version of the SOS
  * screen displayed a hardcoded San Francisco fix regardless of where the device
  * actually was, which would send rescuers to the wrong continent. When no fix is
  * available this returns null and the UI says so plainly.
  */
-class MeshLocationProvider(private val context: Context) {
+class MeshLocationProvider internal constructor(
+    private val context: Context,
+    private val clockNanos: () -> Long,
+    private val revalidationIntervalMillis: Long
+) {
+    constructor(context: Context) : this(
+        context = context,
+        clockNanos = SystemClock::elapsedRealtimeNanos,
+        revalidationIntervalMillis = REVALIDATION_INTERVAL_MILLIS
+    )
 
     companion object {
         private const val TAG = "MeshLocation"
 
-        /** A cached fix older than this is treated as unusable for an emergency. */
-        private const val MAX_FIX_AGE_MILLIS = 5 * 60 * 1000L
+        /** A fix older than this is treated as unusable for an emergency. */
+        const val MAX_FIX_AGE_MILLIS = 5 * 60 * 1000L
+
+        /** Monotonic equivalent of [MAX_FIX_AGE_MILLIS] for elapsed-realtime checks. */
+        const val MAX_FIX_AGE_NANOS = MAX_FIX_AGE_MILLIS * 1_000_000L
+
+        /** How often retained UI fixes are rechecked even when no callbacks arrive. */
+        const val REVALIDATION_INTERVAL_MILLIS = 2_000L
 
         /** Minimum interval between active position updates. */
         private const val UPDATE_INTERVAL_MILLIS = 5_000L
 
         /** Report every update regardless of how little the device moved. */
         private const val UPDATE_MIN_DISTANCE_M = 0f
+
+        /**
+         * Converts a platform [Location] to a [Fix] only when its monotonic
+         * timestamp is present, not in the future, and within [maxAgeNanos] of
+         * [nowElapsedNanos].
+         */
+        internal fun toFreshFix(
+            location: Location,
+            nowElapsedNanos: Long,
+            maxAgeNanos: Long = MAX_FIX_AGE_NANOS
+        ): Fix? {
+            val fixElapsed = location.elapsedRealtimeNanos
+            if (fixElapsed <= 0L || nowElapsedNanos <= 0L || maxAgeNanos < 0L) return null
+            val ageNanos = nowElapsedNanos - fixElapsed
+            if (ageNanos !in 0L..maxAgeNanos) return null
+            return Fix(
+                latitude = location.latitude,
+                longitude = location.longitude,
+                accuracyMeters = location.accuracy,
+                elapsedRealtimeNanos = fixElapsed
+            )
+        }
+
+        /**
+         * Selects the most accurate fresh fix from [candidates], ignoring
+         * fixes with missing, future-dated, or expired monotonic timestamps.
+         */
+        internal fun selectBestFreshFix(
+            candidates: Iterable<Location>,
+            nowElapsedNanos: Long,
+            maxAgeNanos: Long = MAX_FIX_AGE_NANOS
+        ): Fix? = candidates
+            .mapNotNull { toFreshFix(it, nowElapsedNanos, maxAgeNanos) }
+            .minByOrNull { it.accuracyMeters.takeIf { a -> a > 0f } ?: Float.MAX_VALUE }
+
+        /**
+         * Returns [fix] only if it is still fresh at [nowElapsedNanos], or null
+         * once it expires or if its timestamp is invalid or future-dated.
+         */
+        internal fun revalidateFix(
+            fix: Fix?,
+            nowElapsedNanos: Long,
+            maxAgeNanos: Long = MAX_FIX_AGE_NANOS
+        ): Fix? = fix?.takeIf { it.isFreshAt(nowElapsedNanos, maxAgeNanos) }
+
+        /** Formats a non-negative fix age for display in readiness readouts. */
+        fun formatAge(ageMillis: Long): String {
+            val seconds = ageMillis.coerceAtLeast(0L) / 1_000L
+            return when {
+                seconds < 5L -> "just now"
+                seconds < 60L -> "${seconds}s ago"
+                else -> "${seconds / 60L}m ago"
+            }
+        }
     }
 
-    /** A position fix good enough to attach to an emergency broadcast. */
+    /**
+     * A position fix retaining its monotonic acquisition time so callers can
+     * recompute age and reject expiry immediately before use.
+     */
     data class Fix(
         val latitude: Double,
         val longitude: Double,
         val accuracyMeters: Float,
-        val ageMillis: Long
+        val elapsedRealtimeNanos: Long
     ) {
+        /**
+         * Returns the fix's age in milliseconds at [nowElapsedNanos], or null
+         * when the monotonic timestamp is missing or lies in the future.
+         */
+        fun ageMillisAt(nowElapsedNanos: Long): Long? {
+            if (elapsedRealtimeNanos <= 0L || nowElapsedNanos <= 0L) return null
+            val ageNanos = nowElapsedNanos - elapsedRealtimeNanos
+            if (ageNanos < 0L) return null
+            return ageNanos / 1_000_000L
+        }
+
+        /**
+         * True only when this fix has a valid monotonic timestamp, is not in
+         * the future relative to [nowElapsedNanos], and is at most [maxAgeNanos] old.
+         */
+        fun isFreshAt(
+            nowElapsedNanos: Long,
+            maxAgeNanos: Long = MAX_FIX_AGE_NANOS
+        ): Boolean {
+            if (elapsedRealtimeNanos <= 0L || nowElapsedNanos <= 0L || maxAgeNanos < 0L) {
+                return false
+            }
+            val ageNanos = nowElapsedNanos - elapsedRealtimeNanos
+            return ageNanos in 0L..maxAgeNanos
+        }
+
         fun formatted(): String {
             val ns = if (latitude >= 0) "N" else "S"
             val ew = if (longitude >= 0) "E" else "W"
@@ -55,11 +161,28 @@ class MeshLocationProvider(private val context: Context) {
                 accuracyMeters
             )
         }
+
+        /** Formats coordinates together with the elapsed age at [nowElapsedNanos]. */
+        fun formattedWithAge(nowElapsedNanos: Long): String {
+            val ageMs = ageMillisAt(nowElapsedNanos) ?: return formatted()
+            return "${formatted()} · ${formatAge(ageMs)}"
+        }
     }
+
+    /** Current monotonic elapsed-realtime timestamp in nanoseconds. */
+    fun nowElapsedRealtimeNanos(): Long = clockNanos()
+
+    /**
+     * Revalidates a retained [fix] immediately before display or use so a fix
+     * captured while GPS was available cannot silently outlive [MAX_FIX_AGE_NANOS].
+     */
+    fun revalidate(fix: Fix?, nowElapsedNanos: Long = clockNanos()): Fix? =
+        revalidateFix(fix, nowElapsedNanos)
 
     /**
      * Returns the best recent fix, or null when location is unavailable,
-     * permission is denied, or every provider's fix is too stale to trust.
+     * permission is denied, or every provider's fix is missing a valid monotonic
+     * timestamp, future-dated, or too stale to trust.
      */
     fun lastKnownFix(): Fix? {
         if (!MeshPermissions.canUseLocation(context)) return null
@@ -79,11 +202,7 @@ class MeshLocationProvider(private val context: Context) {
             }
         }
 
-        val now = System.currentTimeMillis()
-        return candidates
-            .filter { now - it.time <= MAX_FIX_AGE_MILLIS }
-            .minByOrNull { it.accuracy.takeIf { a -> a > 0f } ?: Float.MAX_VALUE }
-            ?.toFix(now)
+        return selectBestFreshFix(candidates, clockNanos())
     }
 
     /**
@@ -96,8 +215,9 @@ class MeshLocationProvider(private val context: Context) {
      * for a fix ourselves, while a screen that needs one is open, is the only way
      * to reliably have coordinates when the user hits send.
      *
-     * Emits the last known fix immediately (if any) so the UI is not blank while
-     * the first real update arrives.
+     * Emits the last known fix immediately (if any), validates active callbacks
+     * with the same monotonic freshness rules, and emits null once a retained fix
+     * expires even if no further provider callbacks arrive.
      */
     fun positionUpdates(): Flow<Fix?> = callbackFlow {
         if (!MeshPermissions.canUseLocation(context)) {
@@ -112,10 +232,44 @@ class MeshLocationProvider(private val context: Context) {
             return@callbackFlow
         }
 
-        trySend(lastKnownFix())
+        val initial = lastKnownFix()
+        val latest = AtomicReference<Fix?>(initial)
+        trySend(initial)
 
-        val listener = LocationListener { location ->
-            trySend(location.toFix(System.currentTimeMillis()))
+        // Explicit implementation instead of a SAM lambda: on pre-API-30 devices
+        // (minSdk 26), LocationListener callbacks may lack default methods and a
+        // lambda throws AbstractMethodError at runtime.
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                val now = clockNanos()
+                val candidate = toFreshFix(location, now)
+                if (candidate != null) {
+                    latest.set(candidate)
+                    trySend(candidate)
+                } else {
+                    val current = latest.get()
+                    if (current != null && !current.isFreshAt(now) && latest.compareAndSet(current, null)) {
+                        trySend(null)
+                    }
+                }
+            }
+
+            override fun onProviderEnabled(provider: String) = Unit
+
+            override fun onProviderDisabled(provider: String) = Unit
+
+            @Deprecated("Deprecated in Java")
+            override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) = Unit
+        }
+
+        val expiryJob = launch {
+            while (true) {
+                delay(revalidationIntervalMillis)
+                val current = latest.get() ?: continue
+                if (!current.isFreshAt(clockNanos()) && latest.compareAndSet(current, null)) {
+                    trySend(null)
+                }
+            }
         }
 
         val registered = mutableListOf<String>()
@@ -142,6 +296,7 @@ class MeshLocationProvider(private val context: Context) {
         }
 
         awaitClose {
+            expiryJob.cancel()
             try {
                 manager.removeUpdates(listener)
             } catch (e: Exception) {
@@ -168,11 +323,4 @@ class MeshLocationProvider(private val context: Context) {
     } catch (e: Exception) {
         emptyList()
     }
-
-    private fun Location.toFix(now: Long) = Fix(
-        latitude = latitude,
-        longitude = longitude,
-        accuracyMeters = accuracy,
-        ageMillis = (now - time).coerceAtLeast(0)
-    )
 }
