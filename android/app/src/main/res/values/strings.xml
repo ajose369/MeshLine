@@ -12,6 +12,18 @@
     <string name="relay_notification_core_failed">Secure core unavailable — relay stopped.</string>
     <string name="relay_notification_needs_permission">Waiting for nearby device permissions.</string>
     <string name="relay_notification_no_transport">No radio available for the mesh.</string>
+    <string name="relay_notification_bt_off">Bluetooth is off — waiting to resume.</string>
+    <string name="relay_notification_stopped">Relay stopped.</string>
+    <string name="relay_notification_gatt_failed">Bluetooth server failed — retrying…</string>
+    <string name="relay_notification_scan_failed">Bluetooth scan failed — retrying…</string>
+    <string name="relay_notification_advertise_degraded">Relay limited: advertising unavailable.</string>
+    <string name="relay_notification_retry_pending">Bluetooth error — retrying…</string>
+    <string name="status_bluetooth_off">bluetooth off</string>
+    <string name="status_needs_permission">needs permission</string>
+    <string name="status_radio_error">radio error</string>
+    <string name="status_degraded">limited</string>
+    <string name="status_starting">starting</string>
+    <string name="status_offline">offline</string>
 
     <plurals name="relay_notification_peers">
         <item quantity="zero">No devices in range. Still listening.</item>

@@ -17,6 +17,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.meshline.app.bridge.MeshCoreBridge
 import org.meshline.app.security.SecureStateStore
+import org.meshline.app.transport.TransportHealth
 import org.meshline.app.ui.radar.PeerObservation
 import org.meshline.app.ui.radar.RadarProjection
 
@@ -125,11 +126,24 @@ class StoreAndForwardManager private constructor(private val context: Context) {
     private val _peersFlow = MutableStateFlow<List<PeerNodeEntity>>(emptyList())
     val peersFlow: StateFlow<List<PeerNodeEntity>> = _peersFlow.asStateFlow()
 
+    private val _transportHealthFlow = MutableStateFlow<TransportHealth>(TransportHealth.Stopped)
+    val transportHealthFlow: StateFlow<TransportHealth> = _transportHealthFlow.asStateFlow()
+
     private val _transportActiveFlow = MutableStateFlow(false)
     val transportActiveFlow: StateFlow<Boolean> = _transportActiveFlow.asStateFlow()
 
+    fun setTransportHealth(health: TransportHealth) {
+        _transportHealthFlow.value = health
+        _transportActiveFlow.value = health.isTransportActive
+    }
+
     fun setTransportActive(active: Boolean) {
         _transportActiveFlow.value = active
+        if (active && !_transportHealthFlow.value.isTransportActive) {
+            _transportHealthFlow.value = TransportHealth.Running()
+        } else if (!active && _transportHealthFlow.value.isTransportActive) {
+            _transportHealthFlow.value = TransportHealth.Stopped
+        }
     }
 
     private val _groupsFlow = MutableStateFlow<List<GroupEntity>>(emptyList())

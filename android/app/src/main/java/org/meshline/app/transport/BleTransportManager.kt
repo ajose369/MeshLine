@@ -30,6 +30,9 @@ import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.meshline.app.bridge.MeshCoreBridge
 import org.meshline.app.db.CustodyPacket
 import org.meshline.app.db.StoreAndForwardManager
@@ -193,58 +196,149 @@ class BleTransportManager(private val context: Context) {
     private val reassembler = PacketReassembler()
     private val reassemblyLock = Any()
 
+    private val _healthFlow = MutableStateFlow<TransportHealth>(TransportHealth.Stopped)
+    val healthFlow: StateFlow<TransportHealth> = _healthFlow.asStateFlow()
+
+    internal var healthListener: ((TransportHealth) -> Unit)? = null
+
+    internal var adapterProvider: () -> BluetoothAdapter? = { bluetoothManager?.adapter }
+
+    @SuppressLint("MissingPermission")
+    internal var gattServerOpener: (Context, BluetoothGattServerCallback) -> BluetoothGattServer? =
+        { ctx, cb -> (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.openGattServer(ctx, cb) }
+
+    private fun updateHealth(health: TransportHealth) {
+        _healthFlow.value = health
+        lastError = when (health) {
+            is TransportHealth.Failed -> health.reason
+            is TransportHealth.Degraded -> health.reason
+            else -> null
+        }
+        StoreAndForwardManager.getInstance(context).setTransportHealth(health)
+        healthListener?.invoke(health)
+    }
+
     val activePeersCount: Int get() = peerCount.get()
 
     /** Why the transport is not running, for display in the UI. */
     var lastError: String? = null
         private set
 
-    fun isRunning(): Boolean = gattServer != null
+    fun isRunning(): Boolean = gattServer != null && _healthFlow.value.isTransportActive
 
     /**
      * Starts advertising, scanning, and the GATT server.
-     * Returns false without side effects when prerequisites are missing.
+     * Returns false without side effects when prerequisites are missing, and
+     * never reports healthy when the GATT server or scanner is unavailable.
      */
     fun startMeshTransport(): Boolean {
-        val adapter = bluetoothAdapter
+        val adapter = adapterProvider()
         if (adapter == null) {
-            lastError = "This device has no Bluetooth adapter."
+            updateHealth(
+                TransportHealth.Failed(
+                    kind = TransportFailureKind.NO_ADAPTER,
+                    reason = "This device has no Bluetooth adapter.",
+                    retryable = false
+                )
+            )
             return false
         }
         if (!adapter.isEnabled) {
-            lastError = "Bluetooth is turned off."
+            updateHealth(
+                TransportHealth.Failed(
+                    kind = TransportFailureKind.BLUETOOTH_OFF,
+                    reason = "Bluetooth is turned off.",
+                    retryable = false
+                )
+            )
             return false
         }
         if (!MeshPermissions.canConnect(context)) {
-            lastError = "Nearby devices permission is required."
+            updateHealth(
+                TransportHealth.Failed(
+                    kind = TransportFailureKind.PERMISSION_MISSING,
+                    reason = "Nearby devices permission is required.",
+                    retryable = false
+                )
+            )
+            return false
+        }
+        if (!MeshPermissions.canScan(context)) {
+            updateHealth(
+                TransportHealth.Failed(
+                    kind = TransportFailureKind.PERMISSION_MISSING,
+                    reason = "Bluetooth scan permission is required.",
+                    retryable = false
+                )
+            )
             return false
         }
 
-        return try {
-            bleAdvertiser = adapter.bluetoothLeAdvertiser
-            bleScanner = adapter.bluetoothLeScanner
+        updateHealth(TransportHealth.Starting)
 
+        return try {
             initGattServer()
-            startAdvertising()
-            startScanning()
-            lastError = null
-            StoreAndForwardManager.getInstance(context).setTransportActive(true)
+            if (gattServer == null) {
+                stopMeshTransport(
+                    TransportHealth.Failed(
+                        kind = TransportFailureKind.GATT_SERVER_FAILED,
+                        reason = "Bluetooth GATT server could not open.",
+                        retryable = true
+                    )
+                )
+                return false
+            }
+
+            bleScanner = adapter.bluetoothLeScanner
+            if (bleScanner == null || !startScanning()) {
+                stopMeshTransport(
+                    TransportHealth.Failed(
+                        kind = TransportFailureKind.SCAN_FAILED,
+                        reason = "Bluetooth scanner is unavailable.",
+                        retryable = true
+                    )
+                )
+                return false
+            }
+
+            bleAdvertiser = adapter.bluetoothLeAdvertiser
+            val advertiseIssue = startAdvertising()
+            if (advertiseIssue != null) {
+                updateHealth(
+                    TransportHealth.Degraded(
+                        kind = TransportFailureKind.ADVERTISE_FAILED,
+                        reason = advertiseIssue
+                    )
+                )
+            } else {
+                updateHealth(TransportHealth.Running(canAdvertise = true, canScan = true))
+            }
             true
         } catch (e: SecurityException) {
             // Possible if a permission is revoked between the check and the call.
             Log.e(TAG, "Bluetooth permission revoked mid-start.", e)
-            lastError = "Nearby devices permission was revoked."
-            stopMeshTransport()
+            stopMeshTransport(
+                TransportHealth.Failed(
+                    kind = TransportFailureKind.PERMISSION_MISSING,
+                    reason = "Nearby devices permission was revoked.",
+                    retryable = false
+                )
+            )
             false
         } catch (e: Exception) {
             Log.e(TAG, "BLE transport failed to start.", e)
-            lastError = "Bluetooth could not start."
-            stopMeshTransport()
+            stopMeshTransport(
+                TransportHealth.Failed(
+                    kind = TransportFailureKind.UNKNOWN,
+                    reason = "Bluetooth could not start.",
+                    retryable = true
+                )
+            )
             false
         }
     }
 
-    fun stopMeshTransport() {
+    fun stopMeshTransport(targetHealth: TransportHealth = TransportHealth.Stopped) {
         try {
             if (MeshPermissions.canAdvertise(context)) {
                 bleAdvertiser?.stopAdvertising(advertiseCallback)
@@ -273,19 +367,19 @@ class BleTransportManager(private val context: Context) {
             negotiatedMtu.clear()
             synchronized(reassemblyLock) { reassembler.clear() }
             peerCount.set(0)
-            StoreAndForwardManager.getInstance(context).setTransportActive(false)
+            updateHealth(targetHealth)
         }
     }
 
-    private fun startAdvertising() {
+    private fun startAdvertising(): String? {
         if (!MeshPermissions.canAdvertise(context)) {
             Log.w(TAG, "Skipping advertising: permission not granted.")
-            return
+            return "Bluetooth advertising permission not granted."
         }
         val advertiser = bleAdvertiser
         if (advertiser == null) {
             Log.w(TAG, "This device cannot advertise over BLE; it can still scan and relay.")
-            return
+            return "This device cannot advertise over Bluetooth LE."
         }
 
         val settings = AdvertiseSettings.Builder()
@@ -302,12 +396,13 @@ class BleTransportManager(private val context: Context) {
             .build()
 
         advertiser.startAdvertising(settings, data, advertiseCallback)
+        return null
     }
 
-    private fun startScanning() {
+    private fun startScanning(): Boolean {
         if (!MeshPermissions.canScan(context)) {
             Log.w(TAG, "Skipping scan: permission not granted.")
-            return
+            return false
         }
         val filter = ScanFilter.Builder()
             .setServiceUuid(ParcelUuid(MESHLINE_SERVICE_UUID))
@@ -319,10 +414,12 @@ class BleTransportManager(private val context: Context) {
 
         // The grant is checked above, but it can be revoked between that check
         // and this call, which would take the relay service down with it.
-        try {
+        return try {
             bleScanner?.startScan(listOf(filter), settings, scanCallback)
+            true
         } catch (e: SecurityException) {
             Log.w(TAG, "Scan permission revoked before the scan started.", e)
+            false
         }
     }
 
@@ -685,13 +782,12 @@ class BleTransportManager(private val context: Context) {
 
     private fun initGattServer() {
         if (!MeshPermissions.canConnect(context)) return
-        val manager = bluetoothManager ?: return
 
         // As with scanning, the grant checked above can disappear underneath
         // this call. A relay that cannot open its server is degraded; a relay
         // that crashes takes every carried packet with it.
         try {
-            gattServer = manager.openGattServer(context, gattServerCallback)
+            gattServer = gattServerOpener(context, gattServerCallback)
 
             val service = BluetoothGattService(
                 MESHLINE_SERVICE_UUID,
@@ -800,25 +896,45 @@ class BleTransportManager(private val context: Context) {
         }
     }
 
-    private val advertiseCallback = object : AdvertiseCallback() {
+    internal val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
             Log.i(TAG, "Advertising started.")
+            val current = _healthFlow.value
+            if (current is TransportHealth.Degraded && current.kind == TransportFailureKind.ADVERTISE_FAILED) {
+                updateHealth(TransportHealth.Running(canAdvertise = true, canScan = bleScanner != null))
+            }
         }
 
         override fun onStartFailure(errorCode: Int) {
             Log.w(TAG, "Advertising failed with code $errorCode.")
-            StoreAndForwardManager.getInstance(context).setTransportActive(false)
-            lastError = when (errorCode) {
+            val reason = when (errorCode) {
                 ADVERTISE_FAILED_FEATURE_UNSUPPORTED ->
                     "This device cannot advertise over Bluetooth LE."
                 ADVERTISE_FAILED_TOO_MANY_ADVERTISERS ->
                     "Too many Bluetooth advertisers are active."
-                else -> null
+                else -> "Bluetooth advertising failed (code $errorCode)."
+            }
+            if (gattServer != null && bleScanner != null) {
+                updateHealth(
+                    TransportHealth.Degraded(
+                        kind = TransportFailureKind.ADVERTISE_FAILED,
+                        reason = reason,
+                        detail = "errorCode=$errorCode"
+                    )
+                )
+            } else {
+                updateHealth(
+                    TransportHealth.Failed(
+                        kind = TransportFailureKind.ADVERTISE_FAILED,
+                        reason = reason,
+                        retryable = errorCode != ADVERTISE_FAILED_FEATURE_UNSUPPORTED
+                    )
+                )
             }
         }
     }
 
-    private val scanCallback = object : ScanCallback() {
+    internal val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult?) {
             val device = result?.device ?: return
             val address = try {
@@ -834,7 +950,13 @@ class BleTransportManager(private val context: Context) {
 
         override fun onScanFailed(errorCode: Int) {
             Log.w(TAG, "Scan failed with code $errorCode.")
-            StoreAndForwardManager.getInstance(context).setTransportActive(false)
+            updateHealth(
+                TransportHealth.Failed(
+                    kind = TransportFailureKind.SCAN_FAILED,
+                    reason = "Bluetooth scan failed (code $errorCode).",
+                    retryable = true
+                )
+            )
         }
     }
 

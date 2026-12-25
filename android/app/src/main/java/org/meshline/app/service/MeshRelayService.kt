@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.bluetooth.BluetoothAdapter
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -27,6 +28,8 @@ import org.meshline.app.bridge.MeshCoreBridge
 import org.meshline.app.db.StoreAndForwardManager
 import org.meshline.app.permissions.MeshPermissions
 import org.meshline.app.transport.BleTransportManager
+import org.meshline.app.transport.TransportFailureKind
+import org.meshline.app.transport.TransportHealth
 
 /**
  * Foreground service that keeps this device participating in the mesh.
@@ -49,9 +52,36 @@ class MeshRelayService : LifecycleService() {
         const val ACTION_STOP = "org.meshline.app.action.STOP_RELAY"
     }
 
-    private var bleManager: BleTransportManager? = null
-    private var housekeepingJob: Job? = null
+    internal var bleManager: BleTransportManager? = null
+    internal var housekeepingJob: Job? = null
+    internal var retryJob: Job? = null
+    internal var currentHealth: TransportHealth = TransportHealth.Stopped
+    internal var retryAttempt: Int = 0
+    internal var lastNotificationText: String? = null
     private var batteryReceiverRegistered = false
+    private var bluetoothReceiverRegistered = false
+
+    internal var coreInitialiser: (Context) -> Boolean = MeshCoreBridge::initialise
+    internal var permissionCheck: (Context) -> Boolean = MeshPermissions::hasRequired
+    internal var bleManagerFactory: (Context) -> BleTransportManager = { BleTransportManager(it) }
+    internal var stringResolver: (Int) -> String = { getString(it) }
+    internal var peersTextResolver: (Int) -> String = { peers ->
+        resources.getQuantityString(R.plurals.relay_notification_peers, peers, peers)
+    }
+    internal var retryScheduler: (Long, () -> Unit) -> Job = { delayMs, action ->
+        lifecycleScope.launch {
+            delay(delayMs)
+            action()
+        }
+    }
+
+    internal val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            onBluetoothStateChanged(state)
+        }
+    }
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -78,34 +108,34 @@ class MeshRelayService : LifecycleService() {
 
         // Enter the foreground immediately. Android gives a started foreground
         // service a few seconds to post its notification before killing it.
-        startForegroundCompat(getString(R.string.relay_notification_starting))
+        startForegroundCompat(stringResolver(R.string.relay_notification_starting))
 
-        if (!MeshCoreBridge.initialise(this)) {
+        if (!coreInitialiser(this)) {
             Log.e(TAG, "Mesh core unavailable: ${MeshCoreBridge.status}")
-            updateNotification(getString(R.string.relay_notification_core_failed))
+            updateNotification(stringResolver(R.string.relay_notification_core_failed))
             stopSelf()
             return
         }
 
-        if (!MeshPermissions.hasRequired(this)) {
+        if (!permissionCheck(this)) {
             Log.w(TAG, "Missing permissions: ${MeshPermissions.missingRequired(this)}")
-            updateNotification(getString(R.string.relay_notification_needs_permission))
+            val health = TransportHealth.Failed(
+                kind = TransportFailureKind.PERMISSION_MISSING,
+                reason = stringResolver(R.string.relay_notification_needs_permission),
+                retryable = false
+            )
+            applyHealth(health)
             stopSelf()
             return
         }
 
         registerBatteryReceiver()
+        registerBluetoothStateReceiver()
 
-        val manager = BleTransportManager(this)
+        val manager = bleManagerFactory(this)
+        manager.healthListener = { health -> onTransportHealthChanged(health) }
         bleManager = manager
-        if (!manager.startMeshTransport()) {
-            Log.w(TAG, "BLE transport unavailable: ${manager.lastError}")
-            updateNotification(
-                manager.lastError ?: getString(R.string.relay_notification_no_transport)
-            )
-        } else {
-            updateNotification(getString(R.string.relay_notification_active))
-        }
+        attemptStartTransport()
 
         startHousekeeping()
     }
@@ -116,32 +146,183 @@ class MeshRelayService : LifecycleService() {
             stopSelf()
             return START_NOT_STICKY
         }
+        // Calling startService again on a sticky service does not rerun onCreate;
+        // if the transport is not currently active, retry startup now.
+        if (bleManager != null && !currentHealth.isTransportActive) {
+            retryAttempt = 0
+            attemptStartTransport()
+        }
         // Restart if the system kills us: staying on the mesh is the whole point.
         return START_STICKY
+    }
+
+    internal fun onBluetoothStateChanged(state: Int) {
+        when (state) {
+            BluetoothAdapter.STATE_ON -> {
+                Log.i(TAG, "Bluetooth turned on; restarting mesh transport.")
+                cancelRetry()
+                retryAttempt = 0
+                attemptStartTransport()
+            }
+
+            BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
+                Log.i(TAG, "Bluetooth turned off; stopping mesh transport.")
+                cancelRetry()
+                retryAttempt = 0
+                val off = TransportHealth.Failed(
+                    kind = TransportFailureKind.BLUETOOTH_OFF,
+                    reason = stringResolver(R.string.relay_notification_bt_off),
+                    retryable = false
+                )
+                val manager = bleManager
+                if (manager != null) {
+                    manager.stopMeshTransport(off)
+                } else {
+                    applyHealth(off)
+                }
+            }
+        }
+    }
+
+    internal fun attemptStartTransport() {
+        val manager = bleManager ?: return
+        if (!permissionCheck(this)) {
+            cancelRetry()
+            applyHealth(
+                TransportHealth.Failed(
+                    kind = TransportFailureKind.PERMISSION_MISSING,
+                    reason = stringResolver(R.string.relay_notification_needs_permission),
+                    retryable = false
+                )
+            )
+            return
+        }
+        cancelRetry()
+        val started = manager.startMeshTransport()
+        if (started) {
+            retryAttempt = 0
+        }
+    }
+
+    internal fun onTransportHealthChanged(health: TransportHealth) {
+        val resolvedHealth = if (health is TransportHealth.Failed && health.retryable) {
+            health.copy(attempt = retryAttempt)
+        } else {
+            health
+        }
+        applyHealth(resolvedHealth)
+
+        when (resolvedHealth) {
+            is TransportHealth.Running -> {
+                cancelRetry()
+                retryAttempt = 0
+            }
+
+            is TransportHealth.Degraded -> {
+                cancelRetry()
+                retryAttempt = 0
+            }
+
+            is TransportHealth.Failed -> {
+                if (resolvedHealth.retryable) {
+                    scheduleRetry(resolvedHealth)
+                } else {
+                    cancelRetry()
+                }
+            }
+
+            TransportHealth.Stopped, TransportHealth.Starting -> Unit
+        }
+    }
+
+    private fun applyHealth(health: TransportHealth) {
+        currentHealth = health
+        StoreAndForwardManager.getInstance(this).setTransportHealth(health)
+        updateNotification(notificationTextFor(health, bleManager?.activePeersCount ?: 0))
+    }
+
+    private fun scheduleRetry(failure: TransportHealth.Failed) {
+        if (retryJob?.isActive == true) return
+        val delayMs = TransportHealth.computeBackoffMs(retryAttempt)
+        Log.w(
+            TAG,
+            "Transport failed (${failure.kind}); scheduling retry #${retryAttempt + 1} in ${delayMs}ms."
+        )
+        retryAttempt++
+        retryJob = retryScheduler(delayMs) {
+            retryJob = null
+            attemptStartTransport()
+        }
+    }
+
+    private fun cancelRetry() {
+        retryJob?.cancel()
+        retryJob = null
+    }
+
+    internal fun notificationTextFor(health: TransportHealth, peers: Int): String = when (health) {
+        TransportHealth.Starting -> stringResolver(R.string.relay_notification_starting)
+        TransportHealth.Stopped -> stringResolver(R.string.relay_notification_stopped)
+        is TransportHealth.Running -> peersTextResolver(peers)
+        is TransportHealth.Degraded -> when (health.kind) {
+            TransportFailureKind.ADVERTISE_FAILED ->
+                stringResolver(R.string.relay_notification_advertise_degraded)
+            else -> health.reason
+        }
+        is TransportHealth.Failed -> when (health.kind) {
+            TransportFailureKind.BLUETOOTH_OFF ->
+                stringResolver(R.string.relay_notification_bt_off)
+            TransportFailureKind.PERMISSION_MISSING ->
+                stringResolver(R.string.relay_notification_needs_permission)
+            TransportFailureKind.NO_ADAPTER ->
+                stringResolver(R.string.relay_notification_no_transport)
+            TransportFailureKind.GATT_SERVER_FAILED ->
+                stringResolver(R.string.relay_notification_gatt_failed)
+            TransportFailureKind.SCAN_FAILED ->
+                stringResolver(R.string.relay_notification_scan_failed)
+            TransportFailureKind.ADVERTISE_FAILED ->
+                stringResolver(R.string.relay_notification_advertise_degraded)
+            TransportFailureKind.UNKNOWN ->
+                if (health.retryable) stringResolver(R.string.relay_notification_retry_pending)
+                else health.reason
+        }
+    }
+
+    internal fun runHousekeepingTick() {
+        val store = StoreAndForwardManager.getInstance(this)
+        store.prunePeers()
+        store.syncResourcePins()
+        // Never hide a failure or degraded state behind a peer count.
+        if (currentHealth is TransportHealth.Running) {
+            val peers = bleManager?.activePeersCount ?: 0
+            updateNotification(notificationTextFor(currentHealth, peers))
+        }
     }
 
     private fun startHousekeeping() {
         housekeepingJob?.cancel()
         housekeepingJob = lifecycleScope.launch {
-            val store = StoreAndForwardManager.getInstance(this@MeshRelayService)
             while (isActive) {
                 delay(HOUSEKEEPING_INTERVAL_MS)
                 try {
-                    store.prunePeers()
-                    store.syncResourcePins()
-                    val peers = bleManager?.activePeersCount ?: 0
-                    updateNotification(
-                        resources.getQuantityString(
-                            R.plurals.relay_notification_peers,
-                            peers,
-                            peers
-                        )
-                    )
+                    runHousekeepingTick()
                 } catch (e: Exception) {
                     Log.w(TAG, "Housekeeping pass failed.", e)
                 }
             }
         }
+    }
+
+    private fun registerBluetoothStateReceiver() {
+        if (bluetoothReceiverRegistered) return
+        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(bluetoothStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(bluetoothStateReceiver, filter)
+        }
+        bluetoothReceiverRegistered = true
     }
 
     private fun registerBatteryReceiver() {
@@ -162,10 +343,10 @@ class MeshRelayService : LifecycleService() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val channel = NotificationChannel(
             CHANNEL_ID,
-            getString(R.string.relay_channel_name),
+            stringResolver(R.string.relay_channel_name),
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = getString(R.string.relay_channel_description)
+            description = stringResolver(R.string.relay_channel_description)
             setShowBadge(false)
         }
         getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
@@ -189,11 +370,11 @@ class MeshRelayService : LifecycleService() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(getString(R.string.relay_notification_title))
+            .setContentTitle(stringResolver(R.string.relay_notification_title))
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_mesh_notification)
             .setContentIntent(openApp)
-            .addAction(0, getString(R.string.relay_notification_stop), stopRelay)
+            .addAction(0, stringResolver(R.string.relay_notification_stop), stopRelay)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -217,6 +398,7 @@ class MeshRelayService : LifecycleService() {
     }
 
     private fun updateNotification(text: String) {
+        lastNotificationText = text
         try {
             getSystemService(NotificationManager::class.java)
                 ?.notify(NOTIFICATION_ID, buildNotification(text))
@@ -227,6 +409,7 @@ class MeshRelayService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        cancelRetry()
         housekeepingJob?.cancel()
         if (batteryReceiverRegistered) {
             try {
@@ -236,6 +419,15 @@ class MeshRelayService : LifecycleService() {
             }
             batteryReceiverRegistered = false
         }
+        if (bluetoothReceiverRegistered) {
+            try {
+                unregisterReceiver(bluetoothStateReceiver)
+            } catch (e: IllegalArgumentException) {
+                Log.w(TAG, "Bluetooth state receiver was already unregistered.", e)
+            }
+            bluetoothReceiverRegistered = false
+        }
+        bleManager?.healthListener = null
         bleManager?.stopMeshTransport()
         bleManager = null
         super.onDestroy()
