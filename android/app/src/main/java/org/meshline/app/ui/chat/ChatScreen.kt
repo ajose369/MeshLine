@@ -40,8 +40,11 @@ import org.meshline.app.db.GroupEpochStatus
 import org.meshline.app.db.MessageEntity
 import org.meshline.app.db.MessageStatus
 import org.meshline.app.db.PeerNodeEntity
+import org.meshline.app.db.SosAlertEntity
+import org.meshline.app.db.SosAlertFormatter
 import org.meshline.app.db.StoreAndForwardManager
 import org.meshline.app.ui.components.*
+import org.meshline.app.ui.sos.SosDetailDialog
 import org.meshline.app.ui.theme.*
 
 private fun formatTimestamp(millis: Long): String =
@@ -67,6 +70,8 @@ fun ChatScreen() {
     val context = LocalContext.current
     val store = remember { StoreAndForwardManager.getInstance(context) }
     val messages by store.messagesFlow.collectAsState()
+    val sosAlerts by store.sosAlertsFlow.collectAsState()
+    val sosById = remember(sosAlerts) { sosAlerts.associateBy { it.msgId } }
     val peers by store.peersFlow.collectAsState()
     val groups by store.groupsFlow.collectAsState()
     val epochStatuses by store.groupEpochStatusesFlow.collectAsState()
@@ -77,6 +82,7 @@ fun ChatScreen() {
     var verifyingPeer by remember { mutableStateOf<PeerNodeEntity?>(null) }
     var creatingGroup by remember { mutableStateOf(false) }
     var managingGroup by remember { mutableStateOf<GroupEntity?>(null) }
+    var viewingSos by remember { mutableStateOf<SosAlertEntity?>(null) }
 
     // Keep the selection pointing at live data as peers come and go and groups
     // are re-keyed. A stale copy would show an out-of-date member list or a
@@ -216,7 +222,13 @@ fun ChatScreen() {
                     contentPadding = PaddingValues(vertical = 4.dp)
                 ) {
                     items(visibleMessages, key = { it.msgId }) { message ->
-                        MessageBubble(message, showSender = conversation is Conversation.Private)
+                        val alert = if (message.packetType == "PublicSos") sosById[message.msgId] else null
+                        MessageBubble(
+                            message = message,
+                            showSender = conversation is Conversation.Private,
+                            sosAlert = alert,
+                            onOpenSos = if (alert != null) { { viewingSos = alert } } else null
+                        )
                     }
                 }
             }
@@ -334,6 +346,13 @@ fun ChatScreen() {
             store = store,
             onDismiss = { managingGroup = null },
             onNotice = { notice = it }
+        )
+    }
+
+    viewingSos?.let { alert ->
+        SosDetailDialog(
+            alert = alert,
+            onDismiss = { viewingSos = null }
         )
     }
 }
@@ -573,7 +592,12 @@ private fun ChannelChip(
 }
 
 @Composable
-private fun MessageBubble(message: MessageEntity, showSender: Boolean) {
+private fun MessageBubble(
+    message: MessageEntity,
+    showSender: Boolean,
+    sosAlert: SosAlertEntity? = null,
+    onOpenSos: (() -> Unit)? = null
+) {
     val isMe = message.isOutgoing
     val shape = if (isMe) {
         RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp)
@@ -603,6 +627,7 @@ private fun MessageBubble(message: MessageEntity, showSender: Boolean) {
                     if (isMe) NeonCyan.copy(alpha = 0.45f) else GlassSurfaceBorder,
                     shape
                 )
+                .then(if (onOpenSos != null) Modifier.clickable(onClick = onOpenSos) else Modifier)
                 .padding(horizontal = 13.dp, vertical = 10.dp)
         ) {
             if (!isMe || showSender) {
@@ -620,6 +645,21 @@ private fun MessageBubble(message: MessageEntity, showSender: Boolean) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextPrimary
             )
+
+            if (sosAlert != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = if (sosAlert.hasLocation) {
+                        "${SosAlertFormatter.formatCoordinates(sosAlert.latitude, sosAlert.longitude)} · ${stringResource(R.string.sos_bubble_tap_details)}"
+                    } else {
+                        stringResource(R.string.sos_bubble_no_location)
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = if (sosAlert.hasLocation) MeshMono else null,
+                    fontSize = 9.sp,
+                    color = if (sosAlert.hasLocation) NeonCyan else SafetyAmber
+                )
+            }
 
             Spacer(Modifier.height(6.dp))
 
