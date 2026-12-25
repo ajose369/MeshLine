@@ -49,6 +49,8 @@ import org.meshline.app.bridge.MeshCoreBridge
 import org.meshline.app.db.StoreAndForwardManager
 import org.meshline.app.permissions.MeshPermissions
 import org.meshline.app.service.MeshRelayService
+import org.meshline.app.transport.TransportFailureKind
+import org.meshline.app.transport.TransportHealth
 import org.meshline.app.ui.about.AboutSheet
 import org.meshline.app.ui.chat.ChatScreen
 import org.meshline.app.ui.components.*
@@ -176,6 +178,7 @@ private fun MainScaffold() {
     val context = LocalContext.current
     val store = remember { StoreAndForwardManager.getInstance(context) }
     val peers by store.peersFlow.collectAsState()
+    val transportHealth by store.transportHealthFlow.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var showAbout by remember { mutableStateOf(false) }
@@ -190,7 +193,11 @@ private fun MainScaffold() {
                 .windowInsetsPadding(WindowInsets.systemBars)
                 .imePadding()
         ) {
-            BrandBar(peerCount = peers.size, onOpenAbout = { showAbout = true })
+            BrandBar(
+                peerCount = peers.size,
+                transportHealth = transportHealth,
+                onOpenAbout = { showAbout = true }
+            )
 
             Box(Modifier.weight(1f)) {
                 AnimatedContent(
@@ -227,7 +234,12 @@ private fun MainScaffold() {
  * to find out.
  */
 @Composable
-private fun BrandBar(peerCount: Int, onOpenAbout: () -> Unit) {
+private fun BrandBar(
+    peerCount: Int,
+    transportHealth: TransportHealth,
+    onOpenAbout: () -> Unit
+) {
+    val context = LocalContext.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -251,19 +263,26 @@ private fun BrandBar(peerCount: Int, onOpenAbout: () -> Unit) {
             )
         }
         Spacer(Modifier.weight(1f))
-        StatusPill(
-            text = when {
-                !MeshCoreBridge.isReady() -> "core offline"
-                peerCount == 0 -> "searching"
-                peerCount == 1 -> "1 device"
-                else -> "$peerCount devices"
-            },
-            color = when {
-                !MeshCoreBridge.isReady() -> SignalRed
-                peerCount == 0 -> TextMuted
-                else -> EmergencyGreen
+        val (statusText, statusColor) = when {
+            !MeshCoreBridge.isReady() -> "core offline" to SignalRed
+            transportHealth is TransportHealth.Failed -> when (transportHealth.kind) {
+                TransportFailureKind.BLUETOOTH_OFF ->
+                    context.getString(R.string.status_bluetooth_off) to SafetyAmber
+                TransportFailureKind.PERMISSION_MISSING ->
+                    context.getString(R.string.status_needs_permission) to SafetyAmber
+                else -> context.getString(R.string.status_radio_error) to SignalRed
             }
-        )
+            transportHealth is TransportHealth.Degraded ->
+                context.getString(R.string.status_degraded) to SafetyAmber
+            transportHealth is TransportHealth.Starting ->
+                context.getString(R.string.status_starting) to TextMuted
+            transportHealth is TransportHealth.Stopped ->
+                context.getString(R.string.status_offline) to TextMuted
+            peerCount == 0 -> "searching" to TextMuted
+            peerCount == 1 -> "1 device" to EmergencyGreen
+            else -> "$peerCount devices" to EmergencyGreen
+        }
+        StatusPill(text = statusText, color = statusColor)
     }
 }
 
