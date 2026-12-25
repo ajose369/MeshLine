@@ -26,9 +26,13 @@ T0, T1, T2 = "2026-09-21T10:00:00Z", "2026-09-21T11:00:00Z", "2026-09-21T12:00:0
 APP = "android/app/src/main/java/org/meshline/app"
 
 
-def pr(number, head, last=T1, ci="success", mergeable="MERGEABLE", verdicts=None, draft=False):
+def pr(number, head, last=T1, ci="success", mergeable="MERGEABLE", verdicts=None, draft=False, title=None):
     lane, contract = na.pr_lane(head)
-    return na.PR(number, f"PR {number}", head, lane, contract, draft, mergeable, ci, last, verdicts or {})
+    return na.PR(number, title or f"PR {number}", head, lane, contract, draft, mergeable, ci, last, verdicts or {})
+
+
+def closed_pr(number, head, oid, merged=True, title=None):
+    return {"number": number, "title": title or f"PR {number}", "head": head, "oid": oid, "merged": merged}
 
 
 def task(tid, milestone="M0", status="todo", needs=(), **extra):
@@ -36,8 +40,9 @@ def task(tid, milestone="M0", status="todo", needs=(), **extra):
             "status": status, "needs": list(needs), **extra}
 
 
-def state(prs=(), tasks=(), branches=()):
-    return {"prs": list(prs), "tasks": {t["id"]: t for t in tasks}, "branches": list(branches)}
+def state(prs=(), tasks=(), branches=(), closed=(), tips=None):
+    return {"prs": list(prs), "tasks": {t["id"]: t for t in tasks}, "branches": list(branches),
+            "closed": list(closed), "tips": dict(tips or {})}
 
 
 class ConfigTest(unittest.TestCase):
@@ -121,6 +126,44 @@ class DecideTest(unittest.TestCase):
     def test_rfc_addressed_to_lane(self):
         d = na.decide(state(tasks=[task("B-RFC-001", to="A")]), "A")
         self.assertEqual((d["kind"], d["task"]), ("RFC", "B-RFC-001"))
+
+    def test_rfc_with_an_open_answer_is_not_dispatched_again(self):
+        # Seen 2026-11-01..12-25: PR #18 answered B-RFC-001, but only the requester can set the RFC
+        # to done, so Lane A was sent the same RFC on every cycle and burned runs doing nothing.
+        rfcs = [task("B-RFC-001", to="A"), task("B-RFC-002", to="A")]
+        prs = [pr(18, "claude/B-RFC-001-receive-fields", title="[B-RFC-001] Report hops")]
+        d = na.decide(state(prs, rfcs), "A")
+        self.assertEqual((d["kind"], d["task"]), ("RFC", "B-RFC-002"))
+        self.assertEqual(na.decide(state(prs, rfcs[:1]), "A")["kind"], "WAIT")
+        # the id in the title alone (e.g. a contract branch) also counts, and so does a draft
+        prs = [pr(20, "contract/claude-receive", title="[B-RFC-001] x", draft=True)]
+        self.assertEqual(na.decide(state(prs, rfcs[:1]), "A")["kind"], "WAIT")
+
+    def test_rfc_with_a_merged_answer_waits_for_the_requester(self):
+        rfc = [task("B-RFC-001", to="A")]
+        merged = [closed_pr(18, "claude/B-RFC-001-receive-fields", "abc")]
+        self.assertEqual(na.decide(state(tasks=rfc, closed=merged), "A")["kind"], "WAIT")
+
+    def test_rfc_is_still_dispatched_when_its_answer_does_not_count(self):
+        rfc = [task("B-RFC-001", to="A")]
+        reviewed = {"claude": {"verdict": "lgtm", "at": T2}}
+        not_answers = [
+            state([pr(5, "gemini/B-RFC-001-x", title="[B-RFC-001] the requester's own PR", verdicts=reviewed)], rfc),
+            state([pr(5, "claude/B-RFC-0012-x", title="[B-RFC-0012] another id")], rfc),
+            state(tasks=rfc, closed=[closed_pr(18, "claude/B-RFC-001-x", "abc", merged=False)]),
+        ]
+        for s in not_answers:
+            self.assertEqual(na.decide(s, "A")["kind"], "RFC")
+
+    def test_branch_of_a_closed_pr_is_not_unfinished_work(self):
+        # Seen 2026-12-25: claude/A-RFC-003-jni-count-test stayed on origin after PR #14 was closed as
+        # superseded, and would have been dispatched as CONTINUE_BRANCH on every cycle.
+        b = "origin/claude/A-RFC-003-jni-count-test"
+        closed = [closed_pr(14, "claude/A-RFC-003-jni-count-test", "10cea6f", merged=False)]
+        self.assertEqual(na.decide(state(branches=[b], closed=closed, tips={b: "10cea6f"}), "A")["kind"], "WAIT")
+        # a commit pushed after the PR closed is new work again
+        d = na.decide(state(branches=[b], closed=closed, tips={b: "fff0000"}), "A")
+        self.assertEqual((d["kind"], d["branch"]), ("CONTINUE_BRANCH", "claude/A-RFC-003-jni-count-test"))
 
     def test_too_many_open_prs_waits(self):
         prs = [pr(n, f"claude/A-10{n}-x") for n in range(1, 4)]
